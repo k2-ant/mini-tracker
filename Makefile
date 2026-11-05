@@ -39,7 +39,7 @@ fbtest: src/fbtest.c
 
 # --- GUI (ARMv7 musl, static): gfx + input + box art + tracker core + sqlite -
 GUISRC = src/gui.c src/gfx.c src/input.c src/tracker.c $(SQLITESRC)
-gui: $(GUISRC) src/gfx.h src/input.h src/tracker.h src/font.h third_party/stb_image.h
+gui: $(GUISRC) src/gfx.h src/input.h src/tracker.h src/font.h src/font_lg.h third_party/stb_image.h
 	$(ARMCC) -O2 -static -march=armv7-a -mfpu=neon-vfpv4 -mfloat-abi=hard \
 	         -Ithird_party -Ithird_party/sqlite -Isrc \
 	         -DSQLITE_THREADSAFE=0 -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_DQS=0 \
@@ -52,7 +52,15 @@ keytest: src/keytest.c src/gfx.c src/gfx.h src/font.h
 	         -o keytest.arm src/keytest.c src/gfx.c
 	@file keytest.arm 2>/dev/null || true
 
+# --- host screenshot harness: render every screen to PNG (no device needed) ---
+DB  ?= sample-data/tracker.sqlite
+OUT ?= /tmp/mt-screens
+screens: tools/screens/screens.c src/gui.c src/gfx.c src/tracker.c src/font.h src/font_lg.h
+	$(CC) -std=c99 -O1 -w -Isrc -Ithird_party -Itools/screens/shim $(CFLAGS_SQL) \
+	      -o tools/screens/screens tools/screens/screens.c src/gfx.c src/tracker.c $(LDFLAGS) -lsqlite3
+	mkdir -p $(OUT) && ./tools/screens/screens $(DB) $(OUT)
+
 clean:
 	rm -f tracker tracker.arm fbtest.arm minitracker.arm keytest.arm
 
-.PHONY: clean device fbtest gui keytest
+.PHONY: clean device fbtest gui keytest screens

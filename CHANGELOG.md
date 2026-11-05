@@ -1,5 +1,32 @@
 # Changelog
 
+## v1.1.0 — Text size, custom statuses
+
+### New
+- **Text size: Normal / Large** (Settings → Text size). Large uses a ~30% bigger font across
+  the app: headers, lists, the game page, stats, settings, popups and footers. Lists show fewer
+  rows and scroll more. ([#1](https://github.com/k2-ant/mini-tracker/issues/1))
+- **Custom statuses** (Settings → Statuses). Rename Backlog / Playing / Beaten / Abandoned, or
+  add up to four of your own (e.g. Wishlist, On Hold) with an on-screen keyboard. Custom
+  statuses get their own color and count as "not done" in stats. Deleting one asks first
+  and moves its games back to Backlog.
+- **Renamed ROMs keep their status and tier.** A ROM that disappears is set aside instead of
+  deleted; its status and rank come back if the file returns, or if a ROM in the same system
+  appears with the same title (ignoring tags like `(USA)` / `[!]`).
+- **`.bin` games on cartridge systems** (Atari 2600/5200/7800, Genesis, Master System, Game Gear,
+  ColecoVision, Intellivision, Vectrex, and more) now show up. CD data tracks stay hidden.
+- Systems whose games are all hidden drop off the home list (back when Show hidden is on).
+- PICO-8 `.png` carts are recognized as games, with the cart as box art.
+
+### Fixed
+- Hiding the last visible game in a system could crash or draw garbage, and with favorites
+  sync on could write a broken `favourite.json` entry.
+- `favourite.json` is never replaced by a partial write (e.g. on a full SD card).
+- Games stored in a subfolder of a system (via `miyoogamelist.xml`) now launch and pin to
+  favorites correctly.
+- Launching `Foo.gb` no longer removes the GameSwitcher card for `Foo.gbc`.
+- Settings descriptions no longer run off the screen; the settings list scrolls.
+
 ## v1.0.1 — Bugfix
 
 ### Fixed

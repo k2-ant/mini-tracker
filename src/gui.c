@@ -4,6 +4,7 @@
  * snapshot to import first. D-pad navigable; no SDL, fully static. */
 #define _DEFAULT_SOURCE 1   /* declare usleep/localtime_r/strdup under any -std */
 #include "gfx.h"
+#include "font_lg.h"
 #include "input.h"
 #include "tracker.h"
 #include <stdio.h>
@@ -27,7 +28,7 @@
 #include <signal.h>
 #include <dirent.h>
 
-#define MT_VERSION "1.0.1"
+#define MT_VERSION "1.1.0"
 /* ---- persisted settings (meta keys; defaults are the public-safe values) ---- */
 static int g_favsync = 0;   /* "fav_sync": sync Playing <-> console favourite.json (opt-in) */
 static int g_rumble  = 2;   /* "rumble":   strength 0=Off 1=Light 2=Medium 3=Strong */
@@ -35,6 +36,21 @@ static int g_hero_on = 1;   /* "hero":     ambient box-art backdrop on home */
 static int g_view_default = 0; /* "view": default list(0)/grid(1) when opening a source */
 static int g_npsel   = -1;  /* Now Playing strip focus: -1 = console list, 0..g_nplaying-1 */
 static int g_onbanner = 0;  /* home focus is on the Stats banner card */
+/* "text_size": 0 = Normal, 1 = Large. FB is the body font for the screens that
+ * scale with it (home console rows, game list, game page, settings, status
+ * editor); everything else keeps font_body. Row metrics derive from FB->h and are
+ * set by apply_text_size() (normal values match the original fixed layout). */
+static int g_bigtext = 0;
+static const Font *const FONT_SM = &font_body;      /* the fixed small body font */
+static const Font *FB = &font_body;
+/* Every `font_body` below this line means "the current body font", so all body
+ * text follows the Text size setting. Use *FONT_SM where text must stay small. */
+#define font_body (*FB)
+#define FOOT_H (FB->h + 4)          /* footer bar height: 26 at Normal */
+static int g_rowh = 32;     /* game-list row height  (was ROW_H) */
+static int g_vis  = 11;     /* game-list rows visible (was VIS)  */
+static int g_hrow = 34;     /* home console row height (was HROW) */
+static int g_setrow = 38;   /* settings row height */
 
 /* Stop the VT console from acting on keys (Ctrl/Shift/Alt/Space/Enter) and
  * from drawing text over our framebuffer. Restored on exit. */
@@ -144,9 +160,35 @@ static void apply_theme(void) {
     g_light = t->light;
 }
 
-enum { ST_BACKLOG, ST_PLAYING, ST_BEATEN, ST_ABANDONED };
-static const char *ST_NAME[] = { "Backlog", "Playing", "Beaten", "Abandoned" };
-static const char *ST_DB[]   = { TRK_BACKLOG, TRK_PLAYING, TRK_BEATEN, TRK_ABANDONED };
+/* Statuses: the 4 built-ins keep their meaning (Playing feeds Now Playing and
+ * favorites sync, Beaten/Abandoned are rankable, the rest counts as "not done"),
+ * but the user can rename them. ST_CUSTOM..ST_CUSTOM+N_CUSTOM-1 are optional
+ * user-defined statuses (e.g. "Wishlist", "On Hold"); a custom slot is in use
+ * when its name is non-empty. Custom statuses behave like Backlog in stats. */
+enum { ST_BACKLOG, ST_PLAYING, ST_BEATEN, ST_ABANDONED, ST_CUSTOM };
+#define N_BUILTIN 4
+#define N_CUSTOM  4
+#define N_ST      (N_BUILTIN + N_CUSTOM)
+#define ST_NAME_MAX 14                  /* fits the status pill / rows at Large text */
+static const char *ST_DEFNAME[N_BUILTIN] = { "Backlog", "Playing", "Beaten", "Abandoned" };
+static const char *ST_DB[N_ST] = { TRK_BACKLOG, TRK_PLAYING, TRK_BEATEN, TRK_ABANDONED,
+                                   "custom1", "custom2", "custom3", "custom4" };
+static char g_stname[N_ST][ST_NAME_MAX + 1];   /* "" = default (built-in) / unused (custom) */
+static int st_valid(int s) { return s >= 0 && s < N_ST; }
+static int st_active(int s) { return st_valid(s) && (s < N_BUILTIN || g_stname[s][0]); }
+static const char *st_name(int s) {
+    if (!st_valid(s)) s = ST_BACKLOG;
+    if (g_stname[s][0]) return g_stname[s];
+    return s < N_BUILTIN ? ST_DEFNAME[s] : "Custom";
+}
+static void st_name_key(int s, char *out, int n) { snprintf(out, n, "stname_%s", ST_DB[s]); }
+static void load_status_names(Tracker *t) {
+    for (int s = 0; s < N_ST; s++) {
+        char key[32], v[64]; st_name_key(s, key, sizeof key);
+        trk_get_text(t, key, v, sizeof v, "");
+        snprintf(g_stname[s], sizeof g_stname[s], "%s", v);
+    }
+}
 /* tier rating (beaten games only): 0 = unrated, 1..6 = F,D,C,B,A,S (6=S=best) */
 #define N_TIERS 6
 static const char *TIER_LABEL[] = { "-", "F", "D", "C", "B", "A", "S" };  /* index = rating */
@@ -158,7 +200,11 @@ static const char *TIER_LABEL[] = { "-", "F", "D", "C", "B", "A", "S" };  /* ind
 #define S_PLAYING  0xFF6AA8FFu
 #define S_BEATEN   0xFF2DD4BFu
 #define S_ABANDON  0xFFE0533Cu
+/* custom statuses: purple, amber, pink, orange (bright for chips, deep for light-theme text) */
+static const uint32_t S_CUSTOM[N_CUSTOM]   = { 0xFFA855F7u, 0xFFF5B642u, 0xFFF472B6u, 0xFFFB923Cu };
+static const uint32_t S_CUSTOM_D[N_CUSTOM] = { 0xFF7C3AEDu, 0xFFB7791Fu, 0xFFBE185Du, 0xFFC2410Cu };
 static uint32_t st_color(int s) {
+    if (s >= ST_CUSTOM && s < N_ST) return S_CUSTOM[s - ST_CUSTOM];
     switch (s) { case ST_PLAYING: return S_PLAYING; case ST_BEATEN: return S_BEATEN;
                  case ST_ABANDONED: return S_ABANDON; default: return S_BACKLOG; }
 }
@@ -166,6 +212,7 @@ static uint32_t st_color(int s) {
  * which are filled + white-glyphed, keep the bright fixed colors via st_color). */
 static uint32_t st_textcol(int s) {
     if (!g_light) return st_color(s);
+    if (s >= ST_CUSTOM && s < N_ST) return S_CUSTOM_D[s - ST_CUSTOM];
     switch (s) { case ST_PLAYING: return 0xFF1D4ED8u; case ST_BEATEN: return 0xFF0F766Eu;
                  case ST_ABANDONED: return 0xFFB23A28u; default: return 0xFF565B6Eu; }
 }
@@ -194,8 +241,10 @@ static int view[MAXG]; static int nview;
 
 /* status grouping order: in-progress/unplayed first, done/dropped last */
 static int status_order(int s) {
+    if (s >= ST_CUSTOM && s < N_ST) return 2 + (s - ST_CUSTOM);     /* after Backlog */
     switch (s) { case ST_PLAYING: return 0; case ST_BACKLOG: return 1;
-                 case ST_BEATEN: return 2; case ST_ABANDONED: return 3; default: return 4; }
+                 case ST_BEATEN: return 2 + N_CUSTOM; case ST_ABANDONED: return 3 + N_CUSTOM;
+                 default: return 4 + N_CUSTOM; }
 }
 static int cmp_view(const void *pa, const void *pb) {
     const Game *a = &games[*(const int *)pa], *b = &games[*(const int *)pb];
@@ -262,7 +311,19 @@ static int status_from(const char *s) {
     if (!strcmp(s, "playing")) return ST_PLAYING;
     if (!strcmp(s, "beaten")) return ST_BEATEN;
     if (!strcmp(s, "abandoned")) return ST_ABANDONED;
+    for (int k = ST_CUSTOM; k < N_ST; k++) if (!strcmp(s, ST_DB[k])) return k;
     return ST_BACKLOG;
+}
+
+/* Console name = first path segment of a rom_path (e.g. "GBA/Foo.gba" -> "GBA").
+ * Matches the DB's g.console column, so we can rebuild the console list from
+ * games[] alone (no DB round-trip) after a visibility change. */
+static void path_console(const char *path, char *out, size_t outsz) {
+    const char *slash = strchr(path, '/');
+    size_t n = slash ? (size_t)(slash - path) : strlen(path);
+    if (n >= outsz) n = outsz - 1;
+    memcpy(out, path, n);
+    out[n] = '\0';
 }
 
 /* Per-console counts, excluding hidden games (hidden = rogue/junk the user
@@ -281,6 +342,60 @@ static void recompute(void) {
             default: break;
         }
     }
+}
+
+/* (Re)build the console list and every game's cidx from games[]. A console whose
+ * games are all hidden is dropped entirely (unless "show hidden" is on), so a
+ * fully-hidden system disappears from the home list instead of lingering as 0/0.
+ * Re-runnable after any change to a game's hidden flag or the show_hidden setting;
+ * games[] is ordered by console (the load() query's ORDER BY), so consoles are
+ * contiguous. Leaves cidx = -1 on games whose console was dropped (all hidden, so
+ * never rendered). */
+static void build_consoles(void) {
+    ncons = 0;
+    for (int i = 0; i < ngames; i++) {
+        char cn[32];
+        path_console(games[i].path, cn, sizeof cn);
+        if (ncons == 0 || strcmp(cons[ncons - 1].name, cn) != 0) {
+            if (ncons < MAXC) {
+                snprintf(cons[ncons].name, sizeof cons[ncons].name, "%s", cn);
+                cons[ncons].first = i;
+                ncons++;
+            }
+        }
+        games[i].cidx = ncons - 1;
+    }
+    recompute();                       /* counts (hidden games excluded) */
+    if (g_show_hidden) return;         /* keep every console, even all-hidden ones */
+
+    /* Drop consoles with no shown games, compacting cons[] and remapping cidx. */
+    int remap[MAXC], nc = 0;
+    for (int c = 0; c < ncons; c++) {
+        if (cons[c].count > 0) { remap[c] = nc; if (nc != c) cons[nc] = cons[c]; nc++; }
+        else                     remap[c] = -1;
+    }
+    for (int i = 0; i < ngames; i++) {
+        int oc = games[i].cidx;
+        games[i].cidx = (oc >= 0 && oc < ncons) ? remap[oc] : -1;
+    }
+    if (nc < ncons) memset(&cons[nc], 0, (size_t)(ncons - nc) * sizeof cons[0]);  /* no stale slots */
+    ncons = nc;
+}
+
+/* A game's console name, safe even when its console was dropped from cons[]
+ * (all games hidden -> cidx == -1): falls back to the rom_path's first segment. */
+static const char *game_console(const Game *gm) {
+    static char buf[4][32]; static int k = 0;
+    if (gm->cidx >= 0 && gm->cidx < ncons) return cons[gm->cidx].name;
+    k = (k + 1) & 3;                                   /* a few rotating buffers */
+    path_console(gm->path, buf[k], sizeof buf[k]);
+    return buf[k];
+}
+/* Path of a game relative to its console folder ("GBA/sub/Foo.gba" -> "sub/Foo.gba"),
+ * so ROMs in gamelist subfolders launch / favourite correctly. */
+static const char *game_relpath(const Game *gm) {
+    const char *sl = strchr(gm->path, '/');
+    return sl ? sl + 1 : gm->path;
 }
 
 /* stacked status bar: beaten+playing+abandoned; rest = backlog. Fixed colors. */
@@ -320,7 +435,7 @@ static int sync_favorites(const char *roms_dir) {
         memcpy(console, rel, cl); console[cl] = 0;
         const char *base = strrchr(rel, '/'); base = base ? base + 1 : rel;
         for (int i = 0; i < ngames; i++) {
-            if (strcmp(cons[games[i].cidx].name, console) != 0) continue;
+            if (strcmp(game_console(&games[i]), console) != 0) continue;
             const char *gb = strrchr(games[i].path, '/');
             gb = gb ? gb + 1 : games[i].path;
             if (strcmp(gb, base) == 0) { games[i].favorite = 1; matched++; break; }
@@ -422,8 +537,9 @@ static void write_favourite(Game *gm, int add) {
     snprintf(path, sizeof path, "%s/favourite.json", g_roms);
     snprintf(tmp,  sizeof tmp,  "%s/favourite.json.tmp", g_roms);
     snprintf(bak,  sizeof bak,  "%s/favourite.json.bak", g_roms);
-    const char *console = cons[gm->cidx].name;
-    const char *base = strrchr(gm->path, '/'); base = base ? base + 1 : gm->path;
+    const char *console = game_console(gm);
+    const char *base = strrchr(gm->path, '/'); base = base ? base + 1 : gm->path;   /* for matching */
+    const char *relp = game_relpath(gm);                                            /* for writing */
     const char *imgbase = gm->img[0] ? (strrchr(gm->img, '/') ? strrchr(gm->img, '/') + 1 : gm->img) : "";
     const char *emu = emu_for(console);
 
@@ -432,16 +548,17 @@ static void write_favourite(Game *gm, int add) {
     FILE *in = fopen(path, "r");
     if (in) {
         FILE *bk = fopen(bak, "w");           /* safety backup */
-        char line[1200];
+        char line[4096];
         while (fgets(line, sizeof line, in)) {
             if (bk) fputs(line, bk);
             if (fav_line_match(line, console, base)) continue;   /* drop existing (remove/dedup) */
             fputs(line, out);
             size_t L = strlen(line);
-            if (L && line[L - 1] != '\n') fputc('\n', out);
+            if (L && line[L - 1] != '\n' && feof(in)) fputc('\n', out);   /* only the last line */
         }
-        if (bk) fclose(bk);
+        int bad_bak = bk ? (ferror(bk) | (fclose(bk) != 0)) : 0;
         fclose(in);
+        if (bad_bak) { fclose(out); unlink(tmp); return; }   /* no good backup -> don't touch */
     }
     if (add) {
         char lbl[320]; json_esc(gm->name, lbl, sizeof lbl);
@@ -450,15 +567,16 @@ static void write_favourite(Game *gm, int add) {
                 "{\"label\":\"%s\",\"launch\":\"/mnt/SDCARD/Emu/%s/launch.sh\",\"type\":5,"
                 "\"imgpath\":\"/mnt/SDCARD/Emu/%s/../../Roms/%s/Imgs/%s\","
                 "\"rompath\":\"/mnt/SDCARD/Emu/%s/../../Roms/%s/%s\"}\n",
-                lbl, emu, emu, console, imgbase, emu, console, base);
+                lbl, emu, emu, console, imgbase, emu, console, relp);
         else
             fprintf(out,
                 "{\"label\":\"%s\",\"launch\":\"/mnt/SDCARD/Emu/%s/launch.sh\",\"type\":5,"
                 "\"rompath\":\"/mnt/SDCARD/Emu/%s/../../Roms/%s/%s\"}\n",
-                lbl, emu, emu, console, base);
+                lbl, emu, emu, console, relp);
     }
-    fclose(out);
-    rename(tmp, path);
+    /* never replace the real file with a short/failed write (full card, I/O error) */
+    if (ferror(out) | (fclose(out) != 0)) { unlink(tmp); return; }
+    if (rename(tmp, path) != 0) unlink(tmp);
 }
 
 /* Request launching the actual game. We hand off through OnionOS's OWN game
@@ -474,13 +592,14 @@ static void write_favourite(Game *gm, int add) {
 #define MT_RECENT_KEY  "/tmp/mt_recent_key"  /* raw rompath, for launch.sh de-dupe */
 static int request_launch(Game *gm) {
     if (!g_emu[0] || !g_roms[0]) return 0;
-    const char *console = cons[gm->cidx].name;
+    const char *console = game_console(gm);
     const char *base = strrchr(gm->path, '/'); base = base ? base + 1 : gm->path;
+    const char *relp = game_relpath(gm);                 /* keeps gamelist subfolders */
     const char *emu = emu_for(console);
     char script[600], rom[700];
     snprintf(script, sizeof script, "%s/%s/launch.sh", g_emu, emu);
     if (access(script, F_OK) != 0) return 0;             /* no emulator -> abort safely */
-    snprintf(rom, sizeof rom, "%s/%s/%s", g_roms, console, base);
+    snprintf(rom, sizeof rom, "%s/%s/%s", g_roms, console, relp);
     if (access(rom, F_OK) != 0) return 0;                /* rom gone -> abort safely */
     FILE *f = fopen(MT_LAUNCH_FILE, "w");
     if (!f) return 0;
@@ -500,7 +619,7 @@ static int request_launch(Game *gm) {
      * Best-effort: if any of this fails the game still launches (no card).
      * FAT32 forbids " and \ in names, so the JSON-escaped rompath == the raw key. */
     char rrel[760], irel[820];
-    snprintf(rrel, sizeof rrel, "%s/%s/../../Roms/%s/%s", g_emu, emu, console, base);
+    snprintf(rrel, sizeof rrel, "%s/%s/../../Roms/%s/%s", g_emu, emu, console, relp);
     if (gm->img[0]) {
         snprintf(irel, sizeof irel, "%s", gm->img);
     } else {                                             /* fall back to <rom>.png in Imgs/ */
@@ -563,6 +682,7 @@ static void favsync_reconcile(Tracker *t) {
     sync_favorites(g_roms);                          /* refresh favorite flags */
     for (int i = 0; i < ngames; i++) {
         Game *g = &games[i];
+        if (g->hidden) continue;                     /* hidden = excluded; never auto-change */
         if (g->favorite) {
             if (g->status == ST_BACKLOG) {           /* adopt a console favorite as Playing */
                 g->status = ST_PLAYING; trk_set_status(t, g->path, ST_DB[ST_PLAYING], now);
@@ -599,7 +719,6 @@ static int load(Tracker *t) {
     if (sqlite3_prepare_v2(t->db, sql, -1, &st, NULL) != SQLITE_OK) return -1;
     ngames = ncons = 0;
     while (sqlite3_step(st) == SQLITE_ROW && ngames < MAXG) {
-        const char *cn = (const char *)sqlite3_column_text(st, 0);
         const char *nm = (const char *)sqlite3_column_text(st, 1);
         const char *pa = (const char *)sqlite3_column_text(st, 2);
         const char *stt = (const char *)sqlite3_column_text(st, 3);
@@ -615,19 +734,10 @@ static int load(Tracker *t) {
         g->rating = sqlite3_column_int(st, 8);
         g->beaten_at = (long)sqlite3_column_int64(st, 9);
         g->hours = hrs;
-        if (ncons == 0 || strcmp(cons[ncons - 1].name, cn ? cn : "?") != 0) {
-            if (ncons < MAXC) {
-                snprintf(cons[ncons].name, sizeof cons[ncons].name, "%s", cn ? cn : "?");
-                cons[ncons].first = ngames; cons[ncons].count = 0; cons[ncons].beaten = 0;
-                ncons++;
-            }
-        }
-        g->cidx = ncons - 1;
-        cons[ncons - 1].count++;
         ngames++;
     }
     sqlite3_finalize(st);
-    recompute();
+    build_consoles();   /* groups by console + drops fully-hidden systems */
     return 0;
 }
 
@@ -660,7 +770,7 @@ static double seg_d2(double px, double py, double ax, double ay, double bx, doub
 }
 /* Draw a status glyph (shape, not just color) in an s*s box at (x,y), so the
  * UI is readable without relying on color: check=Beaten, triangle=Playing,
- * X=Abandoned, dash=Backlog. */
+ * X=Abandoned, dash=Backlog, dot=custom status. */
 static void draw_glyph(Gfx *g, int x, int y, int s, int status, uint32_t col) {
     double th2 = (s * 0.15) * (s * 0.15);
     for (int yy = 0; yy < s; yy++) {
@@ -669,6 +779,11 @@ static void draw_glyph(Gfx *g, int x, int y, int s, int status, uint32_t col) {
         for (int xx = 0; xx < s; xx++) {
             int dx = x + xx; if (dx < 0 || dx >= g->w) continue;
             double fx = xx, fy = yy; int on = 0;
+            if (status >= ST_CUSTOM) {      /* custom status: filled dot */
+                double ddx = fx + 0.5 - s * 0.5, ddy = fy + 0.5 - s * 0.5, rr = s * 0.24;
+                if (ddx * ddx + ddy * ddy <= rr * rr) row[dx] = col;
+                continue;
+            }
             switch (status) {
                 case ST_BEATEN:                 /* check mark */
                     if (seg_d2(fx, fy, s*0.18, s*0.52, s*0.40, s*0.74) < th2 ||
@@ -703,7 +818,8 @@ static void draw_status_chip(Gfx *g, int x, int y, int s, int status) {
 static void draw_tier_badge(Gfx *g, int x, int y, int s, int rating) {
     if (rating <= 0) return;
     gfx_rect(g, x, y, s, s, tier_color(rating));
-    const Font *f = (s >= 32) ? &font_title : &font_body;
+    const Font *f = (s >= 32 && s >= font_title.h) ? &font_title
+                  : (s >= FB->h) ? FB : FONT_SM;
     gfx_text(g, f, x + (s - f->w) / 2, y + (s - f->h) / 2, TIER_LABEL[rating], 0xFF101018u);
 }
 
@@ -953,10 +1069,19 @@ static void splash(Gfx *g, const char *path) {
 }
 
 /* ---- screens ---- */
-#define ROW_H 32
 #define LIST_TOP 80
 #define LISTW 360
-#define VIS 11
+
+/* Copy s into out, truncated with ".." so it renders within maxw pixels in f. */
+static void fit_text(const Font *f, const char *s, int maxw, char *out, int n) {
+    int maxc = maxw / f->w; if (maxc < 1) maxc = 1;
+    if (maxc > n - 1) maxc = n - 1;
+    int len = (int)strlen(s);
+    if (len <= maxc) { if (out != s) snprintf(out, n, "%s", s); return; }
+    if (out == s) { if (maxc > 2) { out[maxc - 2] = '.'; out[maxc - 1] = '.'; } out[maxc] = 0; return; }
+    if (maxc <= 2) { snprintf(out, n, "%.*s", maxc, s); return; }
+    snprintf(out, n, "%.*s..", maxc - 2, s);
+}
 
 static void draw_list(Gfx *g, int src, int sel, int top) {
     char buf[256];
@@ -992,30 +1117,31 @@ static void draw_list(Gfx *g, int src, int sel, int top) {
         gfx_text(g, &font_body, 14, LIST_TOP + 10,
                  "No games found. Play a game, then refresh.", C_DIM);
 
-    /* left pane: list */
-    for (int i = 0; i < VIS && ncons; i++) {
+    /* left pane: list (row height + font follow the Text size setting) */
+    int rh = g_rowh, toff = (rh - FB->h) / 2, chip = 14, coff = (rh - 2 - chip) / 2;
+    int bs = FB->h + 2, boff = (rh - 2 - bs) / 2;     /* tier badge size/offset */
+    for (int i = 0; i < g_vis && ncons; i++) {
         int gi = top + i;
         if (gi >= nview) break;
         Game *gm = &games[view[gi]];
-        int ry = LIST_TOP + i * ROW_H;
+        int ry = LIST_TOP + i * rh;
         if (gi == sel) {
-            gfx_rect(g, 4, ry, LISTW - 8, ROW_H - 2, C_SEL);
-            gfx_rect(g, 4, ry, 3, ROW_H - 2, C_TEAL);            /* selected marker */
+            gfx_rect(g, 4, ry, LISTW - 8, rh - 2, C_SEL);
+            gfx_rect(g, 4, ry, 3, rh - 2, C_TEAL);               /* selected marker */
         }
-        draw_status_chip(g, 12, ry + 8, 14, gm->status);         /* status chip + glyph */
+        draw_status_chip(g, 12, ry + coff, chip, gm->status);    /* status chip + glyph */
         int rated = (RANKABLE(gm->status) && gm->rating);
+        char nm[64];
         if (src < 0) {                          /* All Games: show console tag */
-            char nm[40];
-            snprintf(nm, sizeof nm, "%.22s", gm->name);
-            gfx_text(g, &font_body, 34, ry + 6, nm, gi == sel ? C_TEXT : C_DIM);
-            int tagx = LISTW - 10 - gfx_text_w(&font_body, cons[gm->cidx].name);
-            gfx_text(g, &font_body, tagx, ry + 6, cons[gm->cidx].name, C_PURPLE);
-            if (rated) draw_tier_badge(g, tagx - 30, ry + 4, 24, gm->rating);
+            int tagx = LISTW - 10 - gfx_text_w(FB, game_console(gm));
+            fit_text(FB, gm->name, (rated ? tagx - bs - 10 : tagx - 8) - 34, nm, sizeof nm);
+            gfx_text(g, FB, 34, ry + toff, nm, gi == sel ? C_TEXT : C_DIM);
+            gfx_text(g, FB, tagx, ry + toff, game_console(gm), C_PURPLE);
+            if (rated) draw_tier_badge(g, tagx - bs - 6, ry + boff, bs, gm->rating);
         } else {
-            char nm[48];
-            snprintf(nm, sizeof nm, "%.28s", gm->name);
-            gfx_text(g, &font_body, 34, ry + 6, nm, gi == sel ? C_TEXT : C_DIM);
-            if (rated) draw_tier_badge(g, LISTW - 32, ry + 4, 24, gm->rating);
+            fit_text(FB, gm->name, (rated ? LISTW - bs - 14 : LISTW - 12) - 34, nm, sizeof nm);
+            gfx_text(g, FB, 34, ry + toff, nm, gi == sel ? C_TEXT : C_DIM);
+            if (rated) draw_tier_badge(g, LISTW - bs - 8, ry + boff, bs, gm->rating);
         }
     }
 
@@ -1023,7 +1149,7 @@ static void draw_list(Gfx *g, int src, int sel, int top) {
     if (ncons && nview) {
         Game *gm = &games[view[sel]];
         int px0 = LISTW + 6, pw = g->w - px0;
-        gfx_rect(g, px0, LIST_TOP - 2, pw, VIS * ROW_H, C_PANEL);
+        gfx_rect(g, px0, LIST_TOP - 2, pw, g->h - FOOT_H - LIST_TOP - 2, C_PANEL);
         ensure_art(gm->img);
         int ay = LIST_TOP + 8;
         if (art_ok) {
@@ -1037,22 +1163,26 @@ static void draw_list(Gfx *g, int src, int sel, int top) {
             gfx_rect(g, px0 + 18, ay, pw - 36, 150, C_BARBG);
             gfx_text(g, &font_body, px0 + 30, ay + 66, "no box art", C_DIM);
         }
-        int ty = ay + (art_ok ? art_h : 150) + 16;
-        draw_status_chip(g, px0 + 16, ty + 2, 14, gm->status);
-        gfx_text(g, &font_body, px0 + 38, ty, ST_NAME[gm->status], C_TEXT);
+        int ty = ay + (art_ok ? art_h : 150) + 16, lh = FB->h + 4;
+        draw_status_chip(g, px0 + 16, ty + (FB->h - 14) / 2 - 2, 14, gm->status);
+        gfx_text(g, FB, px0 + 38, ty, st_name(gm->status), C_TEXT);
+        ty += lh;
         if (gm->hours >= 0.05) {
             snprintf(buf, sizeof buf, "%.1f h played", gm->hours);
-            gfx_text(g, &font_body, px0 + 16, ty + 26, buf, C_DIM);
+            gfx_text(g, FB, px0 + 16, ty, buf, C_DIM);
         }
+        ty += lh - 4;
         rel_time(gm->last_played, buf, sizeof buf);     /* last-played line */
-        gfx_text(g, &font_body, px0 + 16, ty + 48, buf, C_DIM);
+        fit_text(FB, buf, pw - 24, buf, sizeof buf);
+        gfx_text(g, FB, px0 + 16, ty, buf, C_DIM);
     }
 
     /* footer hints */
-    gfx_rect(g, 0, g->h - 26, g->w, 26, C_TITLE);
-    snprintf(buf, sizeof buf, "A:open  X:sort[%s]  Y:grid  L/R:console  B:menu",
-             SORT_LABEL[g_sort]);
-    gfx_text(g, &font_body, 10, g->h - 23, buf, C_DIM);
+    gfx_rect(g, 0, g->h - FOOT_H, g->w, FOOT_H, C_TITLE);
+    if (g_bigtext) snprintf(buf, sizeof buf, "A:open  X:sort  Y:grid  L/R  B:menu");
+    else snprintf(buf, sizeof buf, "A:open  X:sort[%s]  Y:grid  L/R:console  B:menu",
+                  SORT_LABEL[g_sort]);
+    gfx_text(g, &font_body, 10, g->h - FOOT_H + 3, buf, C_DIM);
     gfx_present(g);
 }
 
@@ -1174,14 +1304,16 @@ static void draw_grid(Gfx *g, int src, int sel, int top) {
         }
     }
     /* bottom bar: selected game name + hints */
-    gfx_rect(g, 0, g->h - 26, g->w, 26, C_TITLE);
-    if (nview) {
-        char nm[48]; snprintf(nm, sizeof nm, "%.18s", games[view[sel]].name);
-        gfx_text(g, &font_body, 10, g->h - 23, nm, C_TEXT);
-    }
+    gfx_rect(g, 0, g->h - FOOT_H, g->w, FOOT_H, C_TITLE);
     char hint[80];
-    snprintf(hint, sizeof hint, "A:open  X:sort[%s]  Y:list  B:menu", SORT_LABEL[g_sort]);
-    gfx_text_right(g, &font_body, g->w - 10, g->h - 23, hint, C_DIM);
+    if (g_bigtext) snprintf(hint, sizeof hint, "A:open X:sort Y:list");
+    else snprintf(hint, sizeof hint, "A:open  X:sort[%s]  Y:list  B:menu", SORT_LABEL[g_sort]);
+    int hw = gfx_text_w(&font_body, hint);
+    if (nview) {                                  /* name gets whatever the hints leave */
+        char nm[64]; fit_text(&font_body, games[view[sel]].name, g->w - 10 - hw - 24, nm, sizeof nm);
+        gfx_text(g, &font_body, 10, g->h - FOOT_H + 3, nm, C_TEXT);
+    }
+    gfx_text_right(g, &font_body, g->w - 10, g->h - FOOT_H + 3, hint, C_DIM);
     gfx_present(g);
 }
 
@@ -1270,9 +1402,9 @@ static void draw_stats(Gfx *g, int scope, int tsel) {
             gfx_text(g, &font_body, cx + 2, cy + box / 2 - 8, m, C_TEXT);
         }
     }
-    gfx_rect(g, 0, g->h - 26, g->w, 26, C_TITLE);
-    gfx_text(g, &font_body, 10, g->h - 23,
-             "Up/Dn: tier   A: open   L/R: console   Y: overview   B: back", C_DIM);
+    gfx_rect(g, 0, g->h - FOOT_H, g->w, FOOT_H, C_TITLE);
+    gfx_text(g, &font_body, 10, g->h - FOOT_H + 3,
+             g_bigtext ? "A:open  L/R:console  Y:overview  B:back" : "Up/Dn: tier   A: open   L/R: console   Y: overview   B: back", C_DIM);
     gfx_present(g);
 }
 
@@ -1281,7 +1413,7 @@ static void draw_stats(Gfx *g, int scope, int tsel) {
  * launched from a drill-in (so the caller exits to launch.sh). */
 static void draw_overview(Gfx *g, int scope);
 static int  save_screenshot(Gfx *g);
-static int  run_tier(Gfx *g, int in, Tracker *t, int scope, int tier);
+static int  run_tier(Gfx *g, int in, Tracker *t, int *scope, int tier);
 static int run_stats(Gfx *g, int in, Tracker *t) {
     int sc = -1, tab = 0, tsel = 0;   /* tab 0 = overview (default), 1 = tier list */
     tab ? draw_stats(g, sc, tsel) : draw_overview(g, sc);
@@ -1297,7 +1429,7 @@ static int run_stats(Gfx *g, int in, Tracker *t) {
         }
         else if (tab && sb == PAD_UP)   { if (tsel > 0) tsel--; }
         else if (tab && sb == PAD_DOWN) { if (tsel < N_TIERS - 1) tsel++; }
-        else if (tab && sb == PAD_A) { if (run_tier(g, in, t, sc, N_TIERS - tsel)) return 1; }
+        else if (tab && sb == PAD_A) { if (run_tier(g, in, t, &sc, N_TIERS - tsel)) return 1; }
         else if (sb == PAD_B || sb == PAD_SELECT) break;
         else continue;
         tab ? draw_stats(g, sc, tsel) : draw_overview(g, sc);
@@ -1432,35 +1564,44 @@ static void draw_overview(Gfx *g, int scope) {
     int pct = tot ? 100 * beaten / tot : 0;
     char b[96];
 
+    /* Rows are spaced from the body font height so Large text never overlaps;
+     * at Normal these reproduce the original positions (56/80/120/142/172/200/286/318/340). */
+    int lh = FB->h, y = 56;
     /* 1) completion bar */
-    gfx_text(g, &font_body, 14, 56, "Completion", C_DIM);
+    gfx_text(g, &font_body, 14, y, "Completion", C_DIM);
     snprintf(b, sizeof b, "%d / %d beaten", beaten, tot);
-    gfx_text_right(g, &font_body, g->w - 14, 56, b, C_DIM);
-    gfx_rect(g, 14, 80, g->w - 28, 26, C_BARBG);
+    gfx_text_right(g, &font_body, g->w - 14, y, b, C_DIM);
+    y += lh + 2;
+    gfx_rect(g, 14, y, g->w - 28, 26, C_BARBG);
     int fillw = tot ? (g->w - 28) * beaten / tot : 0;
-    if (fillw) gfx_rect(g, 14, 80, fillw, 26, S_BEATEN);
+    if (fillw) gfx_rect(g, 14, y, fillw, 26, S_BEATEN);
     snprintf(b, sizeof b, "%d%%", pct);
-    gfx_text_scaled(g, &font_title, 22, 79, b, 0xFF101018u, 1);
+    gfx_text_scaled(g, &font_title, 22, y - 1, b, 0xFF101018u, 1);
+    y += 26 + 14;
 
     /* 2) library mix */
-    gfx_text(g, &font_body, 14, 120, "Library", C_DIM);
-    draw_status_bar(g, 14, 142, g->w - 28, 22, tot, beaten, playing, aband);
-    int lx = 14, ly = 172;
+    gfx_text(g, &font_body, 14, y, "Library", C_DIM);
+    y += lh;
+    draw_status_bar(g, 14, y, g->w - 28, 22, tot, beaten, playing, aband);
+    y += 22 + 8;
+    int lx = 14, ly = y, gap = g_bigtext ? 10 : 16, cyo = (lh - 14) / 2 - 2;
     int backlog = tot - beaten - playing - aband;
-    draw_status_chip(g, lx, ly, 14, ST_BEATEN); snprintf(b,sizeof b,"%d beaten", beaten);
-    lx = gfx_text(g, &font_body, lx + 20, ly - 2, b, C_DIM) + 16;
-    draw_status_chip(g, lx, ly, 14, ST_PLAYING); snprintf(b,sizeof b,"%d playing", playing);
-    lx = gfx_text(g, &font_body, lx + 20, ly - 2, b, C_DIM) + 16;
-    draw_status_chip(g, lx, ly, 14, ST_BACKLOG); snprintf(b,sizeof b,"%d backlog", backlog);
-    lx = gfx_text(g, &font_body, lx + 20, ly - 2, b, C_DIM) + 16;
-    if (aband) { draw_status_chip(g, lx, ly, 14, ST_ABANDONED); snprintf(b,sizeof b,"%d dropped", aband);
+    draw_status_chip(g, lx, ly + cyo, 14, ST_BEATEN); snprintf(b,sizeof b,"%d beaten", beaten);
+    lx = gfx_text(g, &font_body, lx + 20, ly - 2, b, C_DIM) + gap;
+    draw_status_chip(g, lx, ly + cyo, 14, ST_PLAYING); snprintf(b,sizeof b,"%d playing", playing);
+    lx = gfx_text(g, &font_body, lx + 20, ly - 2, b, C_DIM) + gap;
+    draw_status_chip(g, lx, ly + cyo, 14, ST_BACKLOG); snprintf(b,sizeof b,"%d backlog", backlog);
+    lx = gfx_text(g, &font_body, lx + 20, ly - 2, b, C_DIM) + gap;
+    if (aband) { draw_status_chip(g, lx, ly + cyo, 14, ST_ABANDONED); snprintf(b,sizeof b,"%d dropped", aband);
                  gfx_text(g, &font_body, lx + 20, ly - 2, b, C_DIM); }
+    y = ly + lh + 6;
 
     /* 3) beaten by month (last 6) */
-    gfx_text(g, &font_body, 14, 200, "Beaten by month", C_DIM);
+    gfx_text(g, &font_body, 14, y, "Beaten by month", C_DIM);
     static const char *MON[] = {"Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"};
     int mmax = 1; for (int i = 0; i < 6; i++) if (mon[i] > mmax) mmax = mon[i];
-    int cbw = (g->w - 28) / 6, baseY = 286, bmaxh = 60;
+    int bmaxh = g_bigtext ? 30 : 60;
+    int cbw = (g->w - 28) / 6, baseY = y + lh + 4 + bmaxh;
     for (int i = 0; i < 6; i++) {
         int mh = mon[i] * bmaxh / mmax;
         int bx2 = 14 + i * cbw, bw2 = cbw - 12;
@@ -1468,31 +1609,39 @@ static void draw_overview(Gfx *g, int scope) {
         int mi = ((nowtm.tm_mon - (5 - i)) % 12 + 12) % 12;
         gfx_text(g, &font_body, bx2 + (bw2 - gfx_text_w(&font_body, MON[mi])) / 2, baseY + 4, MON[mi], C_DIM);
         if (mon[i]) { char c[8]; snprintf(c,sizeof c,"%d",mon[i]);
-                      gfx_text(g, &font_body, bx2 + (bw2 - gfx_text_w(&font_body,c))/2, baseY - mh - 18, c, C_TEXT); }
+                      int cy2 = baseY - mh - lh + 4; if (mh > lh) cy2 = baseY - mh + 2;   /* inside tall bars */
+                      gfx_text(g, &font_body, bx2 + (bw2 - gfx_text_w(&font_body,c))/2, cy2, c,
+                               mh > lh ? 0xFF101018u : C_TEXT); }
     }
+    y = baseY + 4 + lh + 6;
 
-    /* 4) most played */
-    gfx_text(g, &font_body, 14, 318, "Most played", C_DIM);
+    /* 4) most played (as many rows as fit: 5 at Normal) */
+    gfx_text(g, &font_body, 14, y, "Most played", C_DIM);
+    y += lh;
     qsort(idx, nidx, sizeof(int), ov_cmp_hours);
-    int rows = nidx < 5 ? nidx : 5, ry = 340;
+    int fitrows = (g->h - FOOT_H - 4 - y) / lh; if (fitrows < 1) fitrows = 1;
+    int rows = nidx < 5 ? nidx : 5; if (rows > fitrows) rows = fitrows;
+    int ry = y;
     double toph = nidx ? games[idx[0]].hours : 1; if (toph < 0.1) toph = 0.1;
     for (int i = 0; i < rows; i++) {
         Game *gm = &games[idx[i]];
-        char nm[40]; snprintf(nm, sizeof nm, "%.24s", gm->name);
+        int barx = g_bigtext ? 380 : 360;
+        char nm[48]; fit_text(&font_body, gm->name, barx - 18 - 10, nm, sizeof nm);
         gfx_text(g, &font_body, 18, ry + 2, nm, C_TEXT);
         snprintf(b, sizeof b, "%.1f h", gm->hours);
         gfx_text_right(g, &font_body, g->w - 14, ry + 2, b, C_DIM);  /* hours pinned right */
-        int barx = 360, barright = g->w - 14 - gfx_text_w(&font_body, b) - 12;  /* end before hours */
+        int barright = g->w - 14 - gfx_text_w(&font_body, b) - 12;   /* end before hours */
         int barw = barright - barx; if (barw < 12) barw = 12;
-        gfx_rect(g, barx, ry + 3, barw, 12, C_BARBG);
+        int byo = (lh - 12) / 2 + 2;
+        gfx_rect(g, barx, ry + byo, barw, 12, C_BARBG);
         int fw = (int)(barw * gm->hours / toph);
-        if (fw > 0) gfx_rect(g, barx, ry + 3, fw, 12, C_BLUE);
-        ry += 22;
+        if (fw > 0) gfx_rect(g, barx, ry + byo, fw, 12, C_BLUE);
+        ry += lh;
     }
     if (rows == 0) gfx_text(g, &font_body, 18, ry + 2, "No playtime recorded yet.", C_DIM);
 
-    gfx_rect(g, 0, g->h - 26, g->w, 26, C_TITLE);
-    gfx_text(g, &font_body, 10, g->h - 23, "L/R: console   Y: tier list   X: screenshot   B: back", C_DIM);
+    gfx_rect(g, 0, g->h - FOOT_H, g->w, FOOT_H, C_TITLE);
+    gfx_text(g, &font_body, 10, g->h - FOOT_H + 3, g_bigtext ? "L/R:console  Y:tiers  X:shot  B:back" : "L/R: console   Y: tier list   X: screenshot   B: back", C_DIM);
     gfx_present(g);
 }
 
@@ -1506,10 +1655,14 @@ static void overlay_frame(Gfx *g, int bx, int by, int bw, int bh) {
 
 /* ---- unified game page: box art + metadata + status + rating + launch ---- */
 enum { RK_STATUS, RK_RATING, RK_LAUNCH, RK_HIDE };
-/* Build the page's action rows for a game (rating row only when beaten). */
+/* Build the page's rows for a game: one per active status (built-ins + any
+ * custom ones, in display order), then rating (only when rankable), launch, hide.
+ * kind/arg must hold N_ST + 3 entries. */
+#define DETAIL_MAXROWS (N_ST + 3)
 static int detail_rows(Game *gm, int *kind, int *arg) {
     int n = 0;
-    for (int i = 0; i < 4; i++) { kind[n] = RK_STATUS; arg[n] = i; n++; }
+    for (int i = 0; i < N_ST; i++)
+        if (st_active(i) || gm->status == i) { kind[n] = RK_STATUS; arg[n] = i; n++; }
     if (RANKABLE(gm->status)) { kind[n] = RK_RATING; arg[n] = 0; n++; }
     kind[n] = RK_LAUNCH; arg[n] = 0; n++;
     kind[n] = RK_HIDE;   arg[n] = 0; n++;
@@ -1519,7 +1672,7 @@ static int detail_rows(Game *gm, int *kind, int *arg) {
  * right = actions. Title bar carries a colored pill for the current status, and
  * the current status row is marked with its color + a check. */
 static void draw_detail(Gfx *g, Game *gm, int sel) {
-    int kind[8], arg[8], nr = detail_rows(gm, kind, arg);
+    int kind[DETAIL_MAXROWS], arg[DETAIL_MAXROWS], nr = detail_rows(gm, kind, arg);
     int beaten = (gm->status == ST_BEATEN);
     char b[80];
     draw_bg(g);
@@ -1527,14 +1680,14 @@ static void draw_detail(Gfx *g, Game *gm, int sel) {
     /* title bar: name + current-status pill */
     gfx_rect(g, 0, 0, g->w, 46, C_TITLE);
     gfx_rect(g, 0, 46, g->w, 2, C_TEAL);
-    char nm[32]; snprintf(nm, sizeof nm, "%.24s", gm->name);
-    gfx_text(g, &font_title, 14, 8, nm, C_TEAL);
     { int s = gm->status;
-      int pw = gfx_text_w(&font_body, ST_NAME[s]) + 46;
-      int px = g->w - pw - 12, py = 9, ph = 28;
+      int pw = gfx_text_w(&font_body, st_name(s)) + 46;
+      int ph = FB->h + 6, px = g->w - pw - 12, py = (46 - ph) / 2;   /* 28 / 9 at Normal */
       gfx_rect(g, px, py, pw, ph, st_color(s));
-      draw_glyph(g, px + 10, py + 6, 16, s, 0xFFFFFFFFu);
-      gfx_text(g, &font_body, px + 32, py + 5, ST_NAME[s], 0xFFFFFFFFu);
+      draw_glyph(g, px + 10, py + (ph - 16) / 2, 16, s, 0xFFFFFFFFu);
+      gfx_text(g, &font_body, px + 32, py + (ph - FB->h) / 2 + 2, st_name(s), 0xFFFFFFFFu);
+      char nm[64]; fit_text(&font_title, gm->name, px - 14 - 10, nm, sizeof nm);
+      gfx_text(g, &font_title, 14, 8, nm, C_TEAL);
     }
 
     /* ---- left column: info card ---- */
@@ -1554,66 +1707,87 @@ static void draw_detail(Gfx *g, Game *gm, int sel) {
         gfx_rect(g, lcx - 80, ay, 160, 150, C_BARBG);
         gfx_text(g, &font_body, lcx - 28, ay + 66, "no art", C_DIM);
     }
+    /* left-column text follows the Text size setting (FB); Normal = original spacing */
+    int lstep = FB->h + 2;                           /* 24 at Normal */
     int ly = ay + dh + 16;
-    gfx_text(g, &font_body, lcx - gfx_text_w(&font_body, cons[gm->cidx].name) / 2, ly,
-             cons[gm->cidx].name, C_PURPLE);
-    ly += 28;
+    { char cn[32]; fit_text(FB, game_console(gm), 290, cn, sizeof cn);
+      gfx_text(g, FB, lcx - gfx_text_w(FB, cn) / 2, ly, cn, C_PURPLE); }
+    ly += lstep + 4;
     int lx = 20;
     if (gm->hours >= 0.05) snprintf(b, sizeof b, "%.1f hours played", gm->hours);
     else                   snprintf(b, sizeof b, "Not played yet");
-    gfx_text(g, &font_body, lx, ly, b, C_TEXT); ly += 24;
+    gfx_text(g, FB, lx, ly, b, C_TEXT); ly += lstep;
     rel_time(gm->last_played, b, sizeof b);
-    gfx_text(g, &font_body, lx, ly, b, C_DIM); ly += 24;
+    fit_text(FB, b, 290 - lx, b, sizeof b);
+    gfx_text(g, FB, lx, ly, b, C_DIM); ly += lstep;
     if (RANKABLE(gm->status)) {
         if (gm->status == ST_BEATEN) { char dt[24]; fmt_date(gm->beaten_at, dt, sizeof dt);
-                                       snprintf(b, sizeof b, "Beaten %s", dt); }
-        else                         snprintf(b, sizeof b, "Abandoned");
-        gfx_text(g, &font_body, lx, ly, b, C_DIM); ly += 28;
+                                       snprintf(b, sizeof b, "%s %s", st_name(ST_BEATEN), dt); }
+        else                         snprintf(b, sizeof b, "%s", st_name(ST_ABANDONED));
+        fit_text(FB, b, 290 - lx, b, sizeof b);
+        gfx_text(g, FB, lx, ly, b, C_DIM); ly += lstep + 4;
         if (gm->rating) {
             draw_tier_badge(g, lx, ly, 34, gm->rating);
-            gfx_text(g, &font_body, lx + 44, ly + 8, "tier rank", C_DIM);
+            gfx_text(g, FB, lx + 44, ly + (34 - FB->h) / 2 + 2, "tier rank", C_DIM);
         } else {
-            gfx_rect(g, lx, ly, 140, 30, C_SEL);
-            gfx_text(g, &font_body, lx + 12, ly + 5, "Not ranked yet", C_DIM);
+            int bw2 = gfx_text_w(FB, "Not ranked yet") + 24;
+            gfx_rect(g, lx, ly, bw2, FB->h + 8, C_SEL);
+            gfx_text(g, FB, lx + 12, ly + 4, "Not ranked yet", C_DIM);
         }
     } else {
         /* not yet a verdict — make the path to a rank obvious */
-        int cw2 = 280;
-        gfx_rect(g, lx - 2, ly - 2, cw2 + 4, 50, C_TEAL);
-        gfx_rect(g, lx, ly, cw2, 46, C_SEL);
-        gfx_text(g, &font_body, lx + 12, ly + 6, "Not ranked yet", C_TEXT);
-        gfx_text(g, &font_body, lx + 12, ly + 26, "Beat or abandon it to rank", C_DIM);
+        const char *hint = g_bigtext ? "Beat or drop to rank" : "Beat or abandon it to rank";
+        int cw2 = 280, bh2 = 2 * FB->h + 2;          /* 46 at Normal */
+        gfx_rect(g, lx - 2, ly - 2, cw2 + 4, bh2 + 4, C_TEAL);
+        gfx_rect(g, lx, ly, cw2, bh2, C_SEL);
+        gfx_text(g, FB, lx + 12, ly + 1 + (FB->h - 22) / 4 + 5, "Not ranked yet", C_TEXT);
+        gfx_text(g, FB, lx + 12, ly + FB->h + 4, hint, C_DIM);
     }
 
-    /* ---- right column: actions ---- */
+    /* ---- right column: status rows (built-in + custom) then actions ----
+     * Row heights shrink to fit when there are custom statuses; the STATUS
+     * header is dropped if needed to make room (e.g. 8 statuses at Large). */
     int rx = 312, fullw = g->w - rx - 12;
-    gfx_text(g, &font_body, rx, 60, "STATUS", C_DIM);
-    int sy0 = 84, srh = 33;
-    for (int j = 0; j < 4; j++) {                    /* the 4 status rows */
-        int ry = sy0 + j * srh, rh = srh - 3;
-        int cur = (gm->status == j), s = (sel == j);
-        if (cur) gfx_rect_blend(g, rx - 6, ry, fullw + 6, rh, st_color(j), 40);
-        if (s) { gfx_rect(g, rx - 6, ry, fullw + 6, rh, C_SEL); gfx_rect(g, rx - 6, ry, 3, rh, C_TEAL); }
-        draw_status_chip(g, rx + 2, ry + (rh - 16) / 2, 16, j);
-        uint32_t tc = cur ? st_color(j) : (s ? C_TEXT : C_DIM);
-        gfx_text(g, &font_body, rx + 26, ry + (rh - 18) / 2, ST_NAME[j], tc);
-        if (cur) draw_glyph(g, rx + fullw - 22, ry + (rh - 16) / 2, 16, ST_BEATEN, st_color(j));
+    int nst = 0; while (nst < nr && kind[nst] == RK_STATUS) nst++;
+    int nact = nr - nst;
+    int arh = FB->h + 8;                             /* 30 at Normal */
+    int bottom = g->h - FOOT_H - 6;
+    int sy0 = 62 + FB->h, srh = 33;                  /* 84 at Normal */
+    if (sy0 + nst * srh + 16 + nact * arh > bottom) {
+        sy0 = 56;                                    /* compact: no header */
+        srh = (bottom - sy0 - 16 - nact * arh) / (nst ? nst : 1);
+        if (srh > 33) srh = 33;
+        if (srh < FB->h + 3) srh = FB->h + 3;
+    } else {
+        gfx_text(g, &font_body, rx, sy0 - FB->h - 2, "STATUS", C_DIM);
     }
-    int dy = sy0 + 4 * srh + 4;
+    for (int j = 0; j < nst; j++) {
+        int st = arg[j];
+        int ry = sy0 + j * srh, rh = srh - 3;
+        int cur = (gm->status == st), s = (sel == j);
+        if (cur) gfx_rect_blend(g, rx - 6, ry, fullw + 6, rh, st_color(st), 40);
+        if (s) { gfx_rect(g, rx - 6, ry, fullw + 6, rh, C_SEL); gfx_rect(g, rx - 6, ry, 3, rh, C_TEAL); }
+        draw_status_chip(g, rx + 2, ry + (rh - 16) / 2, 16, st);
+        uint32_t tc = cur ? st_textcol(st) : (s ? C_TEXT : C_DIM);
+        gfx_text(g, FB, rx + 26, ry + (rh - FB->h) / 2 + 2, st_name(st), tc);
+        if (cur) draw_glyph(g, rx + fullw - 22, ry + (rh - 16) / 2, 16, ST_BEATEN, st_color(st));
+    }
+    int dy = sy0 + nst * srh + 4;
     gfx_hline(g, rx - 6, dy, fullw + 6, C_SEL);
-    int ry2 = dy + 12, arh = 30;
-    for (int i = 4; i < nr; i++) {                   /* rating / launch / hide */
-        int ry = ry2 + (i - 4) * arh, s = (sel == i);
+    int ry2 = dy + 12;
+    for (int i = nst; i < nr; i++) {                 /* rating / launch / hide */
+        int ry = ry2 + (i - nst) * arh, s = (sel == i);
         if (s) { gfx_rect(g, rx - 6, ry, fullw + 6, arh - 2, C_SEL); gfx_rect(g, rx - 6, ry, 3, arh - 2, C_TEAL); }
         uint32_t tc = s ? C_TEXT : C_DIM;
         const char *lbl = kind[i] == RK_RATING ? "Change rating"
                         : kind[i] == RK_LAUNCH ? "Launch game"
-                        : (gm->hidden ? "Unhide game" : "Hide (exclude from stats)");
-        gfx_text(g, &font_body, rx + 6, ry + (arh - 18) / 2, lbl, tc);
+                        : (gm->hidden ? "Unhide game"
+                                      : (g_bigtext ? "Hide from stats" : "Hide (exclude from stats)"));
+        gfx_text(g, FB, rx + 6, ry + (arh - FB->h) / 2 + 2, lbl, tc);
     }
 
-    gfx_rect(g, 0, g->h - 26, g->w, 26, C_TITLE);
-    gfx_text(g, &font_body, 10, g->h - 23, "Up/Down: choose    A: select    B: back", C_DIM);
+    gfx_rect(g, 0, g->h - FOOT_H, g->w, FOOT_H, C_TITLE);
+    gfx_text(g, &font_body, 10, g->h - FOOT_H + 3, "Up/Down: choose    A: select    B: back", C_DIM);
     gfx_present(g);
 }
 
@@ -1666,7 +1840,7 @@ static void celebrate(Gfx *g, int in, Tracker *t, Game *gm) {
         if (games[i].status == ST_BEATEN) beaten++;
     }
     int pct = tot ? (100 * beaten / tot) : 0;
-    Console *c = &cons[gm->cidx];
+    Console *c = (gm->cidx >= 0 && gm->cidx < ncons) ? &cons[gm->cidx] : NULL;
     ensure_art(gm->img);
 
     /* confetti, bursting up+out from the art center (no trig: random vx/vy) */
@@ -1717,7 +1891,8 @@ static void celebrate(Gfx *g, int in, Tracker *t, Game *gm) {
         int shown = (beaten * (f + 1)) / FR; if (shown > beaten) shown = beaten;  /* count-up */
         snprintf(s1, sizeof s1, "%d games beaten   %d%% complete", shown, pct);
         gfx_text(g, &font_body, (g->w - gfx_text_w(&font_body, s1)) / 2, yb + 120, s1, C_PURPLE);
-        snprintf(s2, sizeof s2, "%s   %d / %d cleared", c->name, c->beaten, c->count);
+        if (c) snprintf(s2, sizeof s2, "%s   %d / %d cleared", c->name, c->beaten, c->count);
+        else   snprintf(s2, sizeof s2, "%s", game_console(gm));
         gfx_text(g, &font_body, (g->w - gfx_text_w(&font_body, s2)) / 2, yb + 146, s2, st_textcol(ST_PLAYING));
 
         if (f < 6) gfx_rect_blend(g, 0, 0, g->w, g->h, 0xFFFFFFu, (6 - f) * 32);   /* impact flash */
@@ -1805,8 +1980,8 @@ static void draw_surprise(Gfx *g, int gi) {
         const char *l2 = "Every game is in progress, beaten, or dropped — nice work!";
         gfx_text(g, &font_title, (g->w - gfx_text_w(&font_title, l1)) / 2, g->h / 2 - 40, l1, C_TEXT);
         gfx_text(g, &font_body,  (g->w - gfx_text_w(&font_body,  l2)) / 2, g->h / 2 + 4,  l2, C_DIM);
-        gfx_rect(g, 0, g->h - 26, g->w, 26, C_TITLE);
-        gfx_text(g, &font_body, 10, g->h - 23, "B: Back", C_DIM);
+        gfx_rect(g, 0, g->h - FOOT_H, g->w, FOOT_H, C_TITLE);
+        gfx_text(g, &font_body, 10, g->h - FOOT_H + 3, "B: Back", C_DIM);
         gfx_present(g);
         return;
     }
@@ -1834,24 +2009,25 @@ static void draw_surprise(Gfx *g, int gi) {
 
     /* console + playtime, then last-played, each on its own centered line */
     char s[96];
-    if (gm->hours >= 0.05) snprintf(s, sizeof s, "%s    %.1f h played", cons[gm->cidx].name, gm->hours);
-    else                   snprintf(s, sizeof s, "%s", cons[gm->cidx].name);
+    if (gm->hours >= 0.05) snprintf(s, sizeof s, "%s    %.1f h played", game_console(gm), gm->hours);
+    else                   snprintf(s, sizeof s, "%s", game_console(gm));
     gfx_text(g, &font_body, (g->w - gfx_text_w(&font_body, s)) / 2, ay + 50, s, C_PURPLE);
     char lp[48]; rel_time(gm->last_played, lp, sizeof lp);
     gfx_text(g, &font_body, (g->w - gfx_text_w(&font_body, lp)) / 2, ay + 74, lp, C_DIM);
 
-    gfx_rect(g, 0, g->h - 26, g->w, 26, C_TITLE);
-    gfx_text(g, &font_body, 10, g->h - 23,
-             "A: Play it    Y: Mark playing    X: Roll again    B: Back", C_DIM);
+    gfx_rect(g, 0, g->h - FOOT_H, g->w, FOOT_H, C_TITLE);
+    gfx_text(g, &font_body, 10, g->h - FOOT_H + 3,
+             g_bigtext ? "A:play  Y:mark playing  X:reroll  B:back" : "A: Play it    Y: Mark playing    X: Roll again    B: Back", C_DIM);
     gfx_present(g);
 }
 
 /* Unified game popup (list, grid, and Now Playing strip all open this). Lets
  * you set status, rate a beaten game, see metadata, launch, or hide. Returns 1
  * if the user chose Launch (caller should exit so launch.sh runs the game). */
-static int open_detail(Gfx *g, int in, Tracker *t, Game *gm, int cc) {
-    int kind[8], arg[8], nr = detail_rows(gm, kind, arg);
-    int sel = gm->status; if (sel >= nr) sel = 0;          /* start on current status */
+static int open_detail(Gfx *g, int in, Tracker *t, Game *gm, int *cc) {
+    int kind[DETAIL_MAXROWS], arg[DETAIL_MAXROWS], nr = detail_rows(gm, kind, arg);
+    int sel = 0;                                            /* start on current status */
+    for (int i = 0; i < nr; i++) if (kind[i] == RK_STATUS && arg[i] == gm->status) { sel = i; break; }
     draw_detail(g, gm, sel);
     for (;;) {
         int b = input_get(in, 1000);
@@ -1866,7 +2042,7 @@ static int open_detail(Gfx *g, int in, Tracker *t, Game *gm, int cc) {
                 if (arg[sel] == ST_BEATEN && was != ST_BEATEN) celebrate(g, in, t, gm);
                 else if (arg[sel] == ST_ABANDONED && was != ST_ABANDONED)     /* drop -> sad moment + rank */
                     lament(g, in, t, gm);
-                build_view(cc);
+                build_view(*cc);
                 nr = detail_rows(gm, kind, arg);            /* rating row may appear/vanish */
                 if (sel >= nr) sel = nr - 1;
             } else if (k == RK_RATING) {
@@ -1875,9 +2051,22 @@ static int open_detail(Gfx *g, int in, Tracker *t, Game *gm, int cc) {
             } else if (k == RK_LAUNCH) {
                 if (request_launch(gm)) return 1;
             } else {                                         /* RK_HIDE */
+                /* Remember the scoped console by name: build_consoles() may add or
+                 * drop one (and renumber the rest) if this was its last shown game. */
+                char scope_name[32] = "";
+                if (*cc >= 0 && *cc < ncons)
+                    snprintf(scope_name, sizeof scope_name, "%s", cons[*cc].name);
                 gm->hidden = !gm->hidden;
                 trk_set_hidden(t, gm->path, gm->hidden, g_now);
-                recompute(); build_thumbs(); build_view(cc);
+                build_consoles(); build_thumbs();
+                if (scope_name[0]) {                  /* re-find scope; -1 if it vanished */
+                    int ns = -1;
+                    for (int c = 0; c < ncons; c++)
+                        if (strcmp(cons[c].name, scope_name) == 0) { ns = c; break; }
+                    *cc = ns;
+                }
+                build_view(*cc);
+                if (gm->cidx < 0) return 0;           /* its console vanished: nothing left to show */
             }
             draw_detail(g, gm, sel);
         } else if (b == PAD_B || b == PAD_SELECT) break;
@@ -1887,8 +2076,9 @@ static int open_detail(Gfx *g, int in, Tracker *t, Game *gm, int cc) {
 
 /* Drill-in: a full scrollable grid of every game in one tier (within scope).
  * A opens a game (returns 1 if it requested a launch), B returns to the list. */
-static int run_tier(Gfx *g, int in, Tracker *t, int scope, int tier) {
+static int run_tier(Gfx *g, int in, Tracker *t, int *pscope, int tier) {
     static int tv[MAXG];
+    int scope = *pscope;     /* written back: hiding a game can renumber/drop consoles */
     int n = tier_games(scope, tier, tv);
     if (n == 0) return 0;
     int sel = 0, top = 0;
@@ -1925,10 +2115,11 @@ static int run_tier(Gfx *g, int in, Tracker *t, int scope, int tier) {
                 draw_status_chip(g, covx + 5, covy + 5, 22, gm->status);
             }
         }
-        gfx_rect(g, 0, g->h - 26, g->w, 26, C_TITLE);
-        char nm[40]; snprintf(nm, sizeof nm, "%.22s", games[tv[sel]].name);
-        gfx_text(g, &font_body, 10, g->h - 23, nm, C_TEXT);
-        gfx_text_right(g, &font_body, g->w - 10, g->h - 23, "A: open   B: back", C_DIM);
+        gfx_rect(g, 0, g->h - FOOT_H, g->w, FOOT_H, C_TITLE);
+        const char *th = g_bigtext ? "A:open B:back" : "A: open   B: back";
+        char nm[64]; fit_text(&font_body, games[tv[sel]].name, g->w - 10 - gfx_text_w(&font_body, th) - 24, nm, sizeof nm);
+        gfx_text(g, &font_body, 10, g->h - FOOT_H + 3, nm, C_TEXT);
+        gfx_text_right(g, &font_body, g->w - 10, g->h - FOOT_H + 3, th, C_DIM);
         gfx_present(g);
 
         int b = input_get(in, 1000);
@@ -1938,7 +2129,9 @@ static int run_tier(Gfx *g, int in, Tracker *t, int scope, int tier) {
         else if (b == PAD_LEFT)  { if (sel > 0) sel--; }
         else if (b == PAD_RIGHT) { if (sel < n - 1) sel++; }
         else if (b == PAD_A) {
-            if (open_detail(g, in, t, &games[tv[sel]], scope)) { draw_launching(g, games[tv[sel]].name); return 1; }
+            int lr = open_detail(g, in, t, &games[tv[sel]], &scope);
+            *pscope = scope;
+            if (lr) { draw_launching(g, games[tv[sel]].name); return 1; }
             n = tier_games(scope, tier, tv);       /* re-ranking may change the set */
             if (n == 0) return 0;
             if (sel >= n) sel = n - 1;
@@ -1950,7 +2143,9 @@ static int run_tier(Gfx *g, int in, Tracker *t, int scope, int tier) {
     }
 }
 
-#define N_SETTINGS 9
+#define N_SETTINGS 11
+enum { SET_FAVSYNC, SET_RUMBLE, SET_SORT, SET_VIEW, SET_HIDDEN, SET_HERO, SET_THEME,
+       SET_TEXTSIZE, SET_STATUSES, SET_HELP, SET_ABOUT };
 static const char *SETTINGS_LABEL[N_SETTINGS] = {
     "Sync Playing with console favorites",
     "Rumble",
@@ -1959,8 +2154,15 @@ static const char *SETTINGS_LABEL[N_SETTINGS] = {
     "Show hidden games",
     "Hero backdrop",
     "Theme",
+    "Text size",
+    "Statuses",
     "Help & controls",
     "About",
+};
+/* shorter labels for Large text, so label + value still fit one row */
+static const char *SETTINGS_LABEL_LG[N_SETTINGS] = {
+    "Favorites sync", "Rumble", "Default sort", "Default view", "Show hidden",
+    "Hero backdrop", "Theme", "Text size", "Statuses", "Help & controls", "About",
 };
 static const char *SETTINGS_DESC[N_SETTINGS] = {
     "Games marked as 'Playing' will be shown in your favorites folder.",
@@ -1970,98 +2172,370 @@ static const char *SETTINGS_DESC[N_SETTINGS] = {
     "Reveal games you've hidden, so you can unhide them.",
     "Show the top game's box art behind the Now Playing strip.",
     "Color palette for the whole app.",
+    "Bigger text in lists, the game page and settings. Lists scroll more.",
+    "Rename the statuses or add your own (e.g. Wishlist, On Hold).",
     "Buttons, status icons, and what each color means.",
     "Version, tagline and credits.",
 };
 static const char *RUMBLE_NAME[4] = { "Off", "Light", "Medium", "Strong" };
 static void setting_value(int i, char *out, int n) {
     switch (i) {
-        case 0: snprintf(out, n, "%s", g_favsync ? "ON" : "OFF"); break;
-        case 1: snprintf(out, n, "%s", RUMBLE_NAME[g_rumble & 3]); break;
-        case 2: snprintf(out, n, "%s", SORT_LABEL[g_sort % SORT_NMODES]); break;
-        case 3: snprintf(out, n, "%s", g_view_default ? "Grid" : "List"); break;
-        case 4: snprintf(out, n, "%s", g_show_hidden ? "ON" : "OFF"); break;
-        case 5: snprintf(out, n, "%s", g_hero_on ? "ON" : "OFF"); break;
-        case 6: snprintf(out, n, "%s", THEMES[g_theme % N_THEMES].name); break;
+        case SET_FAVSYNC: snprintf(out, n, "%s", g_favsync ? "ON" : "OFF"); break;
+        case SET_RUMBLE:  snprintf(out, n, "%s", RUMBLE_NAME[g_rumble & 3]); break;
+        case SET_SORT:    snprintf(out, n, "%s", SORT_LABEL[g_sort % SORT_NMODES]); break;
+        case SET_VIEW:    snprintf(out, n, "%s", g_view_default ? "Grid" : "List"); break;
+        case SET_HIDDEN:  snprintf(out, n, "%s", g_show_hidden ? "ON" : "OFF"); break;
+        case SET_HERO:    snprintf(out, n, "%s", g_hero_on ? "ON" : "OFF"); break;
+        case SET_THEME:   snprintf(out, n, "%s", THEMES[g_theme % N_THEMES].name); break;
+        case SET_TEXTSIZE: snprintf(out, n, "%s", g_bigtext ? "Large" : "Normal"); break;
+        case SET_STATUSES: { int nc = 0; for (int s = ST_CUSTOM; s < N_ST; s++) nc += st_active(s);
+                             if (nc) snprintf(out, n, "%d custom  >", nc); else snprintf(out, n, "Edit  >"); break; }
         default: out[0] = 0; break;     /* Help/About: no value */
     }
 }
+/* Word-wrap s into up to maxlines lines of at most maxw px in font f, drawing
+ * each at (x, y + i*lh). Returns the number of lines drawn. */
+static int draw_wrapped(Gfx *g, const Font *f, int x, int y, int maxw, int lh, int maxlines,
+                        const char *s, uint32_t col) {
+    int maxc = maxw / f->w, lines = 0;
+    if (maxc < 4) maxc = 4;
+    while (*s && lines < maxlines) {
+        while (*s == ' ') s++;
+        int len = (int)strlen(s), cut = len;
+        if (len > maxc) {
+            cut = maxc;
+            while (cut > 0 && s[cut] != ' ') cut--;
+            if (cut == 0) cut = maxc;              /* one long word: hard break */
+        }
+        char line[160]; if (cut > (int)sizeof line - 1) cut = sizeof line - 1;
+        memcpy(line, s, cut); line[cut] = 0;
+        if (lines == maxlines - 1 && cut < len && cut >= 2) { line[cut - 2] = '.'; line[cut - 1] = '.'; }
+        gfx_text(g, f, x, y + lines * lh, line, col);
+        s += cut; lines++;
+    }
+    return lines;
+}
+/* Settings overlay: a scrolling list (rows sized by Text size) + 2-line help. */
+static int g_settop = 0;
+static int settings_vis(Gfx *g) {
+    int maxbh = g->h - 16;
+    int v = (maxbh - 46 - (2 * FB->h + 16)) / g_setrow;
+    if (v > N_SETTINGS) v = N_SETTINGS;
+    return v < 1 ? 1 : v;
+}
 static void draw_settings(Gfx *g, int sel) {
+    int vis = settings_vis(g);
+    if (sel < g_settop) g_settop = sel;
+    if (sel >= g_settop + vis) g_settop = sel - vis + 1;
     int bw = g->w - 40; if (bw > 600) bw = 600;
-    int bh = 46 + N_SETTINGS * 38 + 44;
+    int desch = 2 * FB->h + 16;                         /* 2-line help: 60 at Normal */
+    int bh = 46 + vis * g_setrow + desch;
     int bx = (g->w - bw) / 2, by = (g->h - bh) / 2;
     overlay_frame(g, bx, by, bw, bh);
     gfx_rect(g, bx, by, bw, 40, C_SEL);
-    gfx_text(g, &font_body, bx + 16, by + 9, "Settings", C_TEXT);
-    gfx_text_right(g, &font_body, bx + bw - 16, by + 9, "A change   B close", C_DIM);
-    for (int i = 0; i < N_SETTINGS; i++) {
-        int ry = by + 46 + i * 38;
-        if (i == sel) { gfx_rect(g, bx + 8, ry, bw - 16, 32, C_SEL); gfx_rect(g, bx + 8, ry, 3, 32, C_TEAL); }
-        gfx_text(g, &font_body, bx + 18, ry + 5, SETTINGS_LABEL[i], i == sel ? C_TEXT : C_DIM);
+    int hy = by + (40 - FB->h) / 2 + 1;                /* 9 at Normal */
+    gfx_text(g, &font_body, bx + 16, hy, "Settings", C_TEXT);
+    gfx_text_right(g, &font_body, bx + bw - 16, hy, "A change   B close", C_DIM);
+    int toff = (g_setrow - 6 - FB->h) / 2 + 2;            /* 5 at Normal */
+    for (int k = 0; k < vis; k++) {
+        int i = g_settop + k;
+        if (i >= N_SETTINGS) break;
+        int ry = by + 46 + k * g_setrow;
+        if (i == sel) { gfx_rect(g, bx + 8, ry, bw - 16, g_setrow - 6, C_SEL); gfx_rect(g, bx + 8, ry, 3, g_setrow - 6, C_TEAL); }
+        gfx_text(g, FB, bx + 18, ry + toff, (g_bigtext ? SETTINGS_LABEL_LG : SETTINGS_LABEL)[i], i == sel ? C_TEXT : C_DIM);
         char v[24]; setting_value(i, v, sizeof v);
         uint32_t vc = C_TEAL;
-        if ((i == 0 && !g_favsync) || (i == 4 && !g_show_hidden) ||
-            (i == 5 && !g_hero_on) || (i == 1 && g_rumble == 0)) vc = C_GRAY;
-        gfx_text_right(g, &font_body, bx + bw - 18, ry + 5, v, vc);
+        if ((i == SET_FAVSYNC && !g_favsync) || (i == SET_HIDDEN && !g_show_hidden) ||
+            (i == SET_HERO && !g_hero_on) || (i == SET_RUMBLE && g_rumble == 0)) vc = C_GRAY;
+        gfx_text_right(g, FB, bx + bw - 18, ry + toff, v, vc);
     }
-    gfx_hline(g, bx + 12, by + bh - 38, bw - 24, C_SEL);
-    gfx_text(g, &font_body, bx + 16, by + bh - 28, SETTINGS_DESC[sel], C_DIM);   /* inline help */
+    /* scroll hints */
+    int ax = bx + 16 + gfx_text_w(&font_body, "Settings") + 12;
+    if (g_settop > 0)                gfx_text(g, &font_body, ax, hy, "^", C_TEAL);
+    if (g_settop + vis < N_SETTINGS) gfx_text(g, &font_body, ax + FB->w + 4, hy, "v", C_TEAL);
+    gfx_hline(g, bx + 12, by + bh - desch + 4, bw - 24, C_SEL);
+    draw_wrapped(g, &font_body, bx + 16, by + bh - desch + 10, bw - 32, FB->h, 2, SETTINGS_DESC[sel], C_DIM);
     gfx_present(g);
+}
+
+/* ---- on-screen keyboard: edit a short name with the D-pad ----
+ * D-pad moves, A types the key, B deletes, Y = space, X = shift,
+ * START = done, SELECT = cancel. Returns 1 if confirmed (buf updated). */
+#define OSK_COLS 10
+static const char *OSK_ROWS[4] = { "ABCDEFGHIJ", "KLMNOPQRST", "UVWXYZ-'&!", "1234567890" };
+enum { OSK_SHIFT, OSK_SPACE, OSK_DEL, OSK_DONE, OSK_NSPECIAL };
+static const char *OSK_SPECIAL[OSK_NSPECIAL] = { "Shift", "Space", "Del", "Done" };
+static void draw_osk(Gfx *g, const char *title, const char *buf, int maxlen, int r, int c, int lower) {
+    draw_bg(g);
+    gfx_rect(g, 0, 0, g->w, 44, C_TITLE);
+    gfx_rect(g, 0, 44, g->w, 2, C_TEAL);
+    gfx_text(g, &font_title, 14, 7, title, C_TEAL);
+    char cnt[40]; snprintf(cnt, sizeof cnt, g_bigtext ? "%d/%d  SEL:cancel" : "%d/%d", (int)strlen(buf), maxlen);
+    gfx_text_right(g, &font_body, g->w - 14, 14, cnt, C_DIM);
+    /* text field */
+    int fw = g->w - 80, fx = 40, fy = 62, fh = font_title.h + 14;
+    gfx_rect(g, fx - 2, fy - 2, fw + 4, fh + 4, C_TEAL);
+    gfx_rect(g, fx, fy, fw, fh, C_PANEL);
+    int ex = gfx_text(g, &font_title, fx + 12, fy + 7, buf, C_TEXT);
+    gfx_rect(g, ex + 1, fy + 8, 3, font_title.h - 2, C_TEAL);        /* caret */
+    /* keys */
+    int kw = 52, kh = 46, gap = 6, total = OSK_COLS * kw + (OSK_COLS - 1) * gap;
+    int ox = (g->w - total) / 2, oy = fy + fh + 22;
+    for (int rr = 0; rr < 4; rr++)
+        for (int cc = 0; cc < OSK_COLS; cc++) {
+            int x = ox + cc * (kw + gap), y = oy + rr * (kh + gap), on = (rr == r && cc == c);
+            if (on) gfx_rect(g, x - 3, y - 3, kw + 6, kh + 6, C_TEAL);
+            gfx_rect(g, x, y, kw, kh, on ? C_SEL : C_BARBG);
+            char k[2] = { OSK_ROWS[rr][cc], 0 };
+            if (lower && k[0] >= 'A' && k[0] <= 'Z') k[0] = (char)(k[0] - 'A' + 'a');
+            gfx_text(g, &font_title, x + (kw - font_title.w) / 2, y + (kh - font_title.h) / 2, k, on ? C_TEXT : C_DIM);
+        }
+    int sw = (total - 3 * gap) / OSK_NSPECIAL, y = oy + 4 * (kh + gap);
+    for (int i = 0; i < OSK_NSPECIAL; i++) {
+        int x = ox + i * (sw + gap), on = (r == 4 && c == i);
+        if (on) gfx_rect(g, x - 3, y - 3, sw + 6, kh + 6, C_TEAL);
+        gfx_rect(g, x, y, sw, kh, on ? C_SEL : (i == OSK_DONE ? C_TITLE : C_BARBG));
+        const char *l = (i == OSK_SHIFT) ? (lower ? "Shift" : "SHIFT") : OSK_SPECIAL[i];
+        gfx_text(g, &font_body, x + (sw - gfx_text_w(&font_body, l)) / 2, y + (kh - font_body.h) / 2, l,
+                 on ? C_TEXT : (i == OSK_DONE ? C_TEAL : C_DIM));
+    }
+    gfx_rect(g, 0, g->h - FOOT_H, g->w, FOOT_H, C_TITLE);
+    gfx_text(g, &font_body, 10, g->h - FOOT_H + 3, g_bigtext ? "A:type B:del Y:space X:shift START:save" : "A:type  B:delete  Y:space  X:shift  START:done  SEL:cancel", C_DIM);
+    gfx_present(g);
+}
+static int osk_edit(Gfx *g, int in, const char *title, char *buf, int bufsz, int maxlen) {
+    char tmp[64];
+    if (maxlen > (int)sizeof tmp - 1) maxlen = sizeof tmp - 1;
+    if (maxlen > bufsz - 1) maxlen = bufsz - 1;
+    snprintf(tmp, sizeof tmp, "%s", buf);
+    if ((int)strlen(tmp) > maxlen) tmp[maxlen] = 0;
+    int r = 0, c = 0, lower = tmp[0] != 0;     /* capitalize the first letter */
+    input_get(in, 0);
+    for (;;) {
+        draw_osk(g, title, tmp, maxlen, r, c, lower);
+        int b = input_get(in, 1000);
+        if (b == PAD_NONE) continue;
+        int L = (int)strlen(tmp), ncol = (r == 4) ? OSK_NSPECIAL : OSK_COLS;
+        int act = -1;                                  /* -1 none; else key action */
+        if (b == PAD_UP) {
+            if (r == 4) c = c * OSK_COLS / OSK_NSPECIAL + 1;
+            r = (r + 4) % 5;
+            if (r == 4) c = c * OSK_NSPECIAL / OSK_COLS;
+        } else if (b == PAD_DOWN) {
+            if (r == 4) c = c * OSK_COLS / OSK_NSPECIAL + 1;
+            r = (r + 1) % 5;
+            if (r == 4) c = c * OSK_NSPECIAL / OSK_COLS;
+        } else if (b == PAD_LEFT)  c = (c + ncol - 1) % ncol;
+        else if (b == PAD_RIGHT)   c = (c + 1) % ncol;
+        else if (b == PAD_A)       act = (r == 4) ? 100 + c : 0;
+        else if (b == PAD_B)       act = 100 + OSK_DEL;
+        else if (b == PAD_Y)       act = 100 + OSK_SPACE;
+        else if (b == PAD_X)       act = 100 + OSK_SHIFT;
+        else if (b == PAD_START)   act = 100 + OSK_DONE;
+        else if (b == PAD_SELECT)  return 0;
+        if (r < 4 && c >= OSK_COLS) c = OSK_COLS - 1;
+        if (r == 4 && c >= OSK_NSPECIAL) c = OSK_NSPECIAL - 1;
+        if (act == 0 && L < maxlen) {
+            char ch = OSK_ROWS[r][c];
+            if (lower && ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
+            tmp[L] = ch; tmp[L + 1] = 0;
+            if (L == 0) lower = 1;                     /* auto-lowercase after first letter */
+        } else if (act == 100 + OSK_SPACE && L < maxlen && L > 0 && tmp[L - 1] != ' ') {
+            tmp[L] = ' '; tmp[L + 1] = 0;
+        } else if (act == 100 + OSK_DEL && L > 0) {
+            tmp[L - 1] = 0;
+            if (L == 1) lower = 0;
+        } else if (act == 100 + OSK_SHIFT) {
+            lower = !lower;
+        } else if (act == 100 + OSK_DONE) {
+            while (L > 0 && tmp[L - 1] == ' ') tmp[--L] = 0;   /* trim trailing space */
+            snprintf(buf, bufsz, "%s", tmp);
+            return 1;
+        }
+    }
+}
+
+/* ---- Status editor (Settings > Statuses): rename built-ins, add/remove custom ---- */
+static void draw_status_editor(Gfx *g, int sel, const char *msg) {
+    draw_bg(g);
+    gfx_rect(g, 0, 0, g->w, 44, C_TITLE);
+    gfx_rect(g, 0, 44, g->w, 2, C_TEAL);
+    gfx_text(g, &font_title, 14, 7, "Statuses", C_TEAL);
+    int rh = FB->h + 14, y0 = 56;
+    if (y0 + N_ST * rh + 30 > g->h - 30) rh = (g->h - 30 - 30 - y0) / N_ST;
+    for (int s = 0; s < N_ST; s++) {
+        int ry = y0 + s * rh, on = (s == sel);
+        if (s == ST_CUSTOM) gfx_hline(g, 14, ry - 2, g->w - 28, C_SEL);
+        if (on) { gfx_rect(g, 10, ry, g->w - 20, rh - 4, C_SEL); gfx_rect(g, 10, ry, 3, rh - 4, C_TEAL); }
+        int ty = ry + (rh - 4 - FB->h) / 2 + 2;
+        if (st_active(s)) {
+            draw_status_chip(g, 22, ry + (rh - 4 - 18) / 2, 18, s);
+            gfx_text(g, FB, 52, ty, st_name(s), on ? C_TEXT : C_DIM);
+            const char *tag = s < N_BUILTIN ? (g_stname[s][0] ? ST_DEFNAME[s] : "built-in") : "custom";
+            gfx_text_right(g, &font_body, g->w - 24, ry + (rh - 4 - 22) / 2 + 2, tag, C_GRAY);
+        } else {
+            gfx_text(g, FB, 52, ty, "+ Add a status", on ? C_TEAL : C_GRAY);
+        }
+    }
+    int fy = g->h - FOOT_H - 28;
+    if (msg && msg[0]) gfx_text(g, &font_body, 14, fy, msg, C_YELLOW);
+    else gfx_text(g, &font_body, 14, fy, "Custom statuses count as not done (like Backlog) in stats.", C_DIM);
+    gfx_rect(g, 0, g->h - FOOT_H, g->w, FOOT_H, C_TITLE);
+    const char *hint = st_active(sel)
+        ? (sel < N_BUILTIN ? "A: rename   X: reset name   B: back" : "A: rename   X: delete   B: back")
+        : "A: add   B: back";
+    gfx_text(g, &font_body, 10, g->h - FOOT_H + 3, hint, C_DIM);
+    gfx_present(g);
+}
+static int confirm_box(Gfx *g, int in, const char *l1, const char *l2) {
+    int bw = g->w - 60; if (bw > 560) bw = 560;
+    int bh = 160, bx = (g->w - bw) / 2, by = (g->h - bh) / 2;
+    overlay_frame(g, bx, by, bw, bh);
+    gfx_rect(g, bx, by, bw, 40, C_RED);
+    gfx_text(g, &font_body, bx + 16, by + 9, l1, 0xFFFFFFFFu);
+    draw_wrapped(g, &font_body, bx + 18, by + 56, bw - 36, 24, 2, l2, C_TEXT);
+    gfx_text(g, &font_body, bx + 16, by + bh - 30, "A: Yes        B: Cancel", C_TEXT);
+    gfx_present(g);
+    for (;;) { int b = input_get(in, 1000);
+               if (b == PAD_A) return 1;
+               if (b == PAD_B || b == PAD_SELECT) return 0; }
+}
+static void run_status_editor(Gfx *g, int in, Tracker *t) {
+    int sel = 0; char msg[96] = "";
+    for (;;) {
+        draw_status_editor(g, sel, msg);
+        msg[0] = 0;
+        int b = input_get(in, 1000);
+        if (b == PAD_NONE) continue;
+        if (b == PAD_UP)        sel = (sel + N_ST - 1) % N_ST;
+        else if (b == PAD_DOWN) sel = (sel + 1) % N_ST;
+        else if (b == PAD_B || b == PAD_SELECT) return;
+        else if (b == PAD_A) {
+            char nm[ST_NAME_MAX + 1];
+            snprintf(nm, sizeof nm, "%s", st_active(sel) ? st_name(sel) : "");
+            const char *ttl = st_active(sel) ? "Rename status" : "New status";
+            if (!osk_edit(g, in, ttl, nm, sizeof nm, ST_NAME_MAX)) continue;
+            int dup = 0;                               /* names must be unique */
+            for (int s = 0; s < N_ST; s++)
+                if (s != sel && st_active(s) && nm[0] && !strcasecmp(st_name(s), nm)) dup = 1;
+            if (dup) { snprintf(msg, sizeof msg, "\"%s\" is already a status.", nm); continue; }
+            if (!nm[0]) {
+                if (sel < N_BUILTIN) g_stname[sel][0] = 0;            /* empty -> default name */
+                else { snprintf(msg, sizeof msg, "Name can't be empty (use X to delete)."); continue; }
+            } else if (sel < N_BUILTIN && !strcmp(nm, ST_DEFNAME[sel])) {
+                g_stname[sel][0] = 0;
+            } else {
+                snprintf(g_stname[sel], sizeof g_stname[sel], "%s", nm);
+            }
+            char key[32]; st_name_key(sel, key, sizeof key);
+            trk_set_text(t, key, g_stname[sel]);
+        } else if (b == PAD_X && st_active(sel)) {
+            char key[32]; st_name_key(sel, key, sizeof key);
+            if (sel < N_BUILTIN) {                                    /* reset to default */
+                g_stname[sel][0] = 0; trk_set_text(t, key, "");
+                continue;
+            }
+            int n = 0;
+            for (int i = 0; i < ngames; i++) if (games[i].status == sel) n++;
+            char l1[64], l2[128];
+            snprintf(l1, sizeof l1, "Delete \"%s\"?", st_name(sel));
+            if (n) snprintf(l2, sizeof l2, "%d game%s will move back to %s.", n, n == 1 ? "" : "s", st_name(ST_BACKLOG));
+            else   snprintf(l2, sizeof l2, "No games use this status.");
+            if (!confirm_box(g, in, l1, l2)) continue;
+            if (n && trk_reassign_status(t, ST_DB[sel], ST_DB[ST_BACKLOG], (long)time(NULL)) < 0) {
+                snprintf(msg, sizeof msg, "Couldn't update games; status kept."); continue;
+            }
+            for (int i = 0; i < ngames; i++) if (games[i].status == sel) games[i].status = ST_BACKLOG;
+            g_stname[sel][0] = 0; trk_set_text(t, key, "");
+            recompute();
+        }
+    }
 }
 static void draw_help(Gfx *g) {
     int bw = g->w - 40; if (bw > 600) bw = 600;
-    int bh = 360, bx = (g->w - bw) / 2, by = (g->h - bh) / 2;
+    int lh = FB->h + 4, lx0 = 18, maxw = bw - 36;
+    /* control lines: one pair per line at Large so nothing runs off the card */
+    static const char *CTL_N[] = { "Home:  D-pad  A open  X roll  Y settings  SEL quit",
+                                   "List:  A open  X sort  Y grid  L/R console  B back" };
+    static const char *CTL_L[] = { "Home: A open  X roll  Y settings", "      SEL quit",
+                                   "List: A open  X sort  Y grid", "      L/R console  B back" };
+    const char **ctl = g_bigtext ? CTL_L : CTL_N;
+    int nctl = g_bigtext ? 4 : 2;
+    const char *tip = "Now Playing = in-progress games, by playtime. Press UP from the top row, L/R to pick, A to open.";
+    int tiplines = g_bigtext ? 4 : 2;
+    int bh = 52 + nctl * lh + 8 + 3 * lh + 8 + tiplines * lh + 40;
+    if (bh > g->h - 8) bh = g->h - 8;
+    int bx = (g->w - bw) / 2, by = (g->h - bh) / 2;
     overlay_frame(g, bx, by, bw, bh);
     gfx_rect(g, bx, by, bw, 40, C_SEL);
-    gfx_text(g, &font_body, bx + 16, by + 9, "Help & controls", C_TEXT);
-    int yy = by + 52, lh = 26, lx = bx + 18;
-    gfx_text(g, &font_body, lx, yy, "Home:  D-pad  A open  X roll  Y settings  SEL quit", C_TEXT); yy += lh;
-    gfx_text(g, &font_body, lx, yy, "List:  A open  X sort  Y grid  L/R console  B back", C_TEXT); yy += lh + 8;
+    gfx_text(g, &font_body, bx + 16, by + (40 - FB->h) / 2 + 1, "Help & controls", C_TEXT);
+    int yy = by + 52, lx = bx + lx0;
+    for (int i = 0; i < nctl; i++) { gfx_text(g, &font_body, lx, yy, ctl[i], C_TEXT); yy += lh; }
+    yy += 8;
     gfx_text(g, &font_body, lx, yy, "Status:", C_DIM); yy += lh;
-    draw_status_chip(g, lx, yy + 3, 14, ST_PLAYING); gfx_text(g, &font_body, lx + 22, yy, "Playing", C_TEXT);
-    draw_status_chip(g, lx + 170, yy + 3, 14, ST_BEATEN); gfx_text(g, &font_body, lx + 192, yy, "Beaten", C_TEXT);
+    int col2 = 0;                                       /* second column clears the longest name */
+    for (int s = 0; s < N_BUILTIN; s++) { int w = gfx_text_w(&font_body, st_name(s)); if (w > col2) col2 = w; }
+    col2 += 22 + 24; if (col2 < 170) col2 = 170;
+    int cy = (FB->h - 14) / 2;
+    draw_status_chip(g, lx, yy + cy, 14, ST_PLAYING);         gfx_text(g, &font_body, lx + 22, yy, st_name(ST_PLAYING), C_TEXT);
+    draw_status_chip(g, lx + col2, yy + cy, 14, ST_BEATEN);    gfx_text(g, &font_body, lx + col2 + 22, yy, st_name(ST_BEATEN), C_TEXT);
     yy += lh;
-    draw_status_chip(g, lx, yy + 3, 14, ST_BACKLOG); gfx_text(g, &font_body, lx + 22, yy, "Backlog", C_TEXT);
-    draw_status_chip(g, lx + 170, yy + 3, 14, ST_ABANDONED); gfx_text(g, &font_body, lx + 192, yy, "Abandoned", C_TEXT);
+    draw_status_chip(g, lx, yy + cy, 14, ST_BACKLOG);         gfx_text(g, &font_body, lx + 22, yy, st_name(ST_BACKLOG), C_TEXT);
+    draw_status_chip(g, lx + col2, yy + cy, 14, ST_ABANDONED); gfx_text(g, &font_body, lx + col2 + 22, yy, st_name(ST_ABANDONED), C_TEXT);
     yy += lh + 8;
-    gfx_text(g, &font_body, lx, yy, "Now Playing = in-progress games, by playtime.", C_DIM); yy += lh;
-    gfx_text(g, &font_body, lx, yy, "Press UP from the top row, L/R to pick, A to open.", C_DIM);
-    gfx_text(g, &font_body, bx + 16, by + bh - 26, "B: back", C_DIM);
+    draw_wrapped(g, &font_body, lx, yy, maxw, lh, tiplines, tip, C_DIM);
+    gfx_text(g, &font_body, bx + 16, by + bh - FB->h - 6, "B: back", C_DIM);
     gfx_present(g);
 }
 static void draw_about(Gfx *g) {
-    int bw = 440, bh = 230, bx = (g->w - bw) / 2, by = (g->h - bh) / 2;
+    int lh = FB->h + 6;
+    int bw = 440 + (g_bigtext ? 60 : 0), bh = 58 + font_title.h + 12 + 3 * lh + 8 + FB->h + 10;
+    int bx = (g->w - bw) / 2, by = (g->h - bh) / 2;
     overlay_frame(g, bx, by, bw, bh);
     gfx_rect(g, bx, by, bw, 40, C_SEL);
-    gfx_text(g, &font_body, bx + 16, by + 9, "About", C_TEXT);
-    gfx_text(g, &font_title, bx + 20, by + 58, "Mini Tracker", C_TEAL);
-    gfx_text(g, &font_body, bx + 20, by + 100, "Track. Beat. Collect.", C_PURPLE);
-    gfx_text(g, &font_body, bx + 20, by + 132, "Version " MT_VERSION, C_TEXT);
-    gfx_text(g, &font_body, bx + 20, by + 160, "A backlog tracker for OnionOS", C_DIM);
-    gfx_text(g, &font_body, bx + 16, by + bh - 24, "B: back", C_DIM);
+    gfx_text(g, &font_body, bx + 16, by + (40 - FB->h) / 2 + 1, "About", C_TEXT);
+    int y = by + 54;
+    gfx_text(g, &font_title, bx + 20, y, "Mini Tracker", C_TEAL);           y += font_title.h + 12;
+    gfx_text(g, &font_body, bx + 20, y, "Track. Beat. Collect.", C_PURPLE); y += lh;
+    gfx_text(g, &font_body, bx + 20, y, "Version " MT_VERSION, C_TEXT);    y += lh;
+    gfx_text(g, &font_body, bx + 20, y, "A backlog tracker for OnionOS", C_DIM);
+    gfx_text(g, &font_body, bx + 16, by + bh - FB->h - 6, "B: back", C_DIM);
     gfx_present(g);
 }
 /* confirmation shown before enabling favorites sync */
 static void draw_favsync_confirm(Gfx *g, int adopt, int push) {
-    int bw = g->w - 60; if (bw > 560) bw = 560;
-    int bh = 220, bx = (g->w - bw) / 2, by = (g->h - bh) / 2;
+    int bw = g->w - 40; if (bw > 580) bw = 580;
+    int lh = FB->h + 2, maxw = bw - 36, nl = g_bigtext ? 2 : 1;
+    int bh = 40 + 14 + 3 * (nl * lh + 8) + 10 + FB->h + 12;
+    int bx = (g->w - bw) / 2, by = (g->h - bh) / 2;
     overlay_frame(g, bx, by, bw, bh);
     gfx_rect(g, bx, by, bw, 40, C_PURPLE);
-    gfx_text(g, &font_body, bx + 16, by + 9, "Enable favorites sync?", C_TEXT);
-    char l[96];
-    snprintf(l, sizeof l, "%d console favorite(s) will become PLAYING", adopt);
-    gfx_text(g, &font_body, bx + 18, by + 58, l, C_BLUE);
-    snprintf(l, sizeof l, "%d Playing game(s) will be pinned as favorites", push);
-    gfx_text(g, &font_body, bx + 18, by + 88, l, C_TEAL);
-    gfx_text(g, &font_body, bx + 18, by + 126, "Beaten / Abandoned marks are never changed.", C_DIM);
-    gfx_text(g, &font_body, bx + 16, by + bh - 28, "A: Enable        B: Cancel", C_TEXT);
+    gfx_text(g, &font_body, bx + 16, by + (40 - FB->h) / 2 + 1, "Enable favorites sync?", C_TEXT);
+    char l[96]; int y = by + 54;
+    snprintf(l, sizeof l, "%d console favorite(s) will become %s", adopt, st_name(ST_PLAYING));
+    y += draw_wrapped(g, &font_body, bx + 18, y, maxw, lh, nl, l, C_BLUE) * lh + 8;
+    snprintf(l, sizeof l, "%d %s game(s) will be pinned as favorites", push, st_name(ST_PLAYING));
+    y += draw_wrapped(g, &font_body, bx + 18, y, maxw, lh, nl, l, C_TEAL) * lh + 8;
+    snprintf(l, sizeof l, "%s / %s marks are never changed.", st_name(ST_BEATEN), st_name(ST_ABANDONED));
+    draw_wrapped(g, &font_body, bx + 18, y, maxw, lh, nl, l, C_DIM);
+    gfx_text(g, &font_body, bx + 16, by + bh - FB->h - 8, "A: Enable        B: Cancel", C_TEXT);
     gfx_present(g);
 }
 
 /* home console list: entry 0 = "All Games", entries 1..ncons = consoles */
 #define HOME_TOP 244
-#define HROW 34
-#define HVIS 6
+
+/* Apply the Text size setting: pick the body font and derive row metrics.
+ * Normal reproduces the original fixed layout (32px list rows, 11 visible;
+ * 34px home rows; 38px settings rows). Needs g_scrh (set after gfx_init). */
+static void apply_text_size(void) {
+    FB = g_bigtext ? &font_body_lg : FONT_SM;
+    g_rowh   = FB->h + 10;
+    g_hrow   = FB->h + 12;
+    g_setrow = FB->h + 16;
+    g_vis  = (g_scrh - FOOT_H - LIST_TOP) / g_rowh;          if (g_vis < 1) g_vis = 1;
+    g_hvis = (g_scrh - HOME_TOP - FOOT_H) / g_hrow;          if (g_hvis < 1) g_hvis = 1;
+}
 
 static void draw_home(Gfx *g, int hsel, int htop) {
     char buf[256];
@@ -2144,35 +2618,38 @@ static void draw_home(Gfx *g, int hsel, int htop) {
     for (int i = 0; i < g_hvis; i++) {
         int ci = htop + i;
         if (ci > ncons) break;                 /* entries: 0..ncons */
-        int ry = HOME_TOP + i * HROW;
+        int ry = HOME_TOP + i * g_hrow;
         int selrow = (ci == hsel && !g_onbanner && g_npsel < 0);
         if (selrow) {
-            gfx_rect(g, 6, ry, g->w - 12, HROW - 2, C_SEL);
-            gfx_rect(g, 6, ry, 4, HROW - 2, C_TEAL);       /* selected marker */
+            gfx_rect(g, 6, ry, g->w - 12, g_hrow - 2, C_SEL);
+            gfx_rect(g, 6, ry, 4, g_hrow - 2, C_TEAL);     /* selected marker */
         }
         const char *nm; int n, bb, pp, aa;
         if (ci == 0) { nm = "All Games"; n = tot; bb = beaten; pp = playing; aa = aband; }
         else { int c = ci - 1; nm = cons[c].name; n = cons[c].count;
                bb = cons[c].beaten; pp = cons[c].playing; aa = cons[c].aband; }
         int pct = n ? (100 * bb / n) : 0;
-        gfx_text(g, &font_body, 18, ry + 8, nm, selrow ? C_TEXT : C_DIM);
+        int ty = ry + (g_hrow - FB->h) / 2 + 2;            /* 8 at Normal */
+        int cntx = g_bigtext ? 166 : 150, barx = g_bigtext ? 266 : 250;
+        char cn[32]; fit_text(FB, nm, cntx - 18 - 6, cn, sizeof cn);
+        gfx_text(g, FB, 18, ty, cn, selrow ? C_TEXT : C_DIM);
         snprintf(buf, sizeof buf, "%d/%d", bb, n);
-        gfx_text(g, &font_body, 150, ry + 8, buf, C_DIM);
-        int barx = 250, barw = g->w - barx - 64, barh = 16;
-        draw_status_bar(g, barx, ry + 7, barw, barh, n, bb, pp, aa);
+        gfx_text(g, FB, cntx, ty, buf, C_DIM);
+        int pctw = 5 * FB->w, barw = g->w - barx - pctw - 14, barh = 16;
+        draw_status_bar(g, barx, ry + (g_hrow - barh) / 2 - 2, barw, barh, n, bb, pp, aa);
         snprintf(buf, sizeof buf, "%d%%", pct);
-        gfx_text_right(g, &font_body, g->w - 14, ry + 8, buf, selrow ? C_TEXT : C_DIM);
+        gfx_text_right(g, FB, g->w - 14, ty, buf, selrow ? C_TEXT : C_DIM);
     }
     if (ngames == 0)
         gfx_text(g, &font_body, 18, HOME_TOP + 8,
                  "No games found yet. Add ROMs to /Roms and reopen.", C_DIM);
-    gfx_rect(g, 0, g->h - 26, g->w, 26, C_TITLE);
+    gfx_rect(g, 0, g->h - FOOT_H, g->w, FOOT_H, C_TITLE);
     if (g_npsel >= 0)
-        gfx_text(g, &font_body, 10, g->h - 23, "A: open    L/R: pick    DOWN: back", C_DIM);
+        gfx_text(g, &font_body, 10, g->h - FOOT_H + 3, "A: open    L/R: pick    DOWN: back", C_DIM);
     else if (g_onbanner)
-        gfx_text(g, &font_body, 10, g->h - 23, "A: open stats    UP/DOWN: move", C_DIM);
+        gfx_text(g, &font_body, 10, g->h - FOOT_H + 3, "A: open stats    UP/DOWN: move", C_DIM);
     else
-        gfx_text(g, &font_body, 10, g->h - 23, "A: open   X: roll   Y: settings   SEL: quit", C_DIM);
+        gfx_text(g, &font_body, 10, g->h - FOOT_H + 3, "A: open   X: roll   Y: settings   SEL: quit", C_DIM);
     gfx_present(g);
 }
 
@@ -2199,7 +2676,7 @@ static void run_onboarding(Gfx *g, int in, Tracker *t) {
         } else if (card == 1) {
             gfx_text(g, &font_title, cx - gfx_text_w(&font_title, "How it works") / 2, 58, "How it works", C_TEAL);
             CT("Press A on a game to set where it stands:", 116, C_TEXT);
-            const char *L[4] = { "Backlog", "Playing", "Beaten", "Abandoned" };
+            const char *L[4] = { st_name(0), st_name(1), st_name(2), st_name(3) };
             int ws[4], tot = 0, gap = 24;
             for (int i = 0; i < 4; i++) { ws[i] = 22 + gfx_text_w(&font_body, L[i]); tot += ws[i]; }
             tot += gap * 3;
@@ -2260,12 +2737,12 @@ static void run_onboarding(Gfx *g, int in, Tracker *t) {
             CT("Press A on a game to begin.", 198, C_TEXT);
             CT("Change anything later in Settings (Y).", 230, C_DIM);
         }
-        gfx_rect(g, 0, g->h - 26, g->w, 26, C_TITLE);
+        gfx_rect(g, 0, g->h - FOOT_H, g->w, FOOT_H, C_TITLE);
         const char *hint = (card == ONB_CARDS - 1) ? "A: start    B: back"
                          : (card == favcard)  ? "L/R: choose   A: confirm   B: back   START: skip"
                          : (card == themecard) ? "L/R: theme   A: next   B: back   START: skip"
                          : "A: next    B: back    START: skip";
-        gfx_text(g, &font_body, 10, g->h - 23, hint, C_DIM);
+        gfx_text(g, &font_body, 10, g->h - FOOT_H + 3, hint, C_DIM);
         onb_dots(g, ONB_CARDS, card);
         gfx_present(g);
 
@@ -2299,8 +2776,11 @@ int main(int argc, char **argv) {
         int n = 0; const char *roms = (argc >= 4) ? argv[3] : NULL;
         trk_import_onion(&t, argv[2], roms, &n);
     }
-    if (argc >= 4 && argv[3][0]) trk_prune_missing(&t, argv[3]);  /* drop deleted ROMs */
+    if (argc >= 4 && argv[3][0]) trk_prune_missing(&t, argv[3]);  /* drop deleted ROMs (status archived) */
+    trk_restore_archived(&t, g_now);                               /* renamed / returned ROMs get it back */
+    g_show_hidden  = trk_get_setting(&t, "show_hidden", 0) ? 1 : 0;   /* before load(): build_consoles() reads it */
     load(&t);
+    load_status_names(&t);
     g_favsync = trk_get_setting(&t, "fav_sync", 0);   /* default OFF: don't touch user favorites */
     g_rumble  = trk_get_setting(&t, "rumble", 2);
     g_hero_on = trk_get_setting(&t, "hero", 1);
@@ -2309,7 +2789,6 @@ int main(int argc, char **argv) {
     g_theme   = trk_get_setting(&t, "theme", 0);
     if (g_theme < 0 || g_theme >= N_THEMES) g_theme = 0;
     g_view_default = trk_get_setting(&t, "view", 1) ? 1 : 0;   /* default: grid */
-    g_show_hidden  = trk_get_setting(&t, "show_hidden", 0) ? 1 : 0;
     int first_run = !trk_get_setting(&t, "onboarded", 0);
     if (first_run) {                                   /* adaptive view: grid only if art-rich */
         int withart = 0;
@@ -2336,7 +2815,8 @@ int main(int argc, char **argv) {
     Gfx g;
     if (gfx_init(&g) != 0) { fprintf(stderr, "gfx_init failed\n"); trk_close(&t); return 1; }
     g_scrw = g.w; g_scrh = g.h;                         /* resolution-aware layout */
-    g_hvis = (g.h - HOME_TOP - 26) / HROW; if (g_hvis < 1) g_hvis = 1;
+    g_bigtext = trk_get_setting(&t, "text_size", 0) ? 1 : 0;
+    apply_text_size();                                  /* row metrics for the real screen */
     build_thumbs();                                     /* builds the hero at real width */
     {   /* launch splash (logo next to the binary) */
         char sp[440]; const char *sl = strrchr(argv[0], '/');
@@ -2376,7 +2856,7 @@ int main(int argc, char **argv) {
 
         if (screen == 0) {                 /* ---- HOME (All Games + consoles) ---- */
             if (b == PAD_Y) {              /* settings overlay (works even with no games) */
-                int ssel = 0;
+                int ssel = 0; g_settop = 0;
                 draw_settings(&g, ssel);
                 for (;;) {
                     int sb = input_get(in, 1000);
@@ -2385,7 +2865,7 @@ int main(int argc, char **argv) {
                     else if (sb == PAD_DOWN) { ssel = (ssel + 1) % N_SETTINGS; draw_settings(&g, ssel); }
                     else if (sb == PAD_A) {
                         switch (ssel) {
-                            case 0:
+                            case SET_FAVSYNC:
                                 if (!g_favsync) {                 /* enabling: confirm first */
                                     sync_favorites(g_roms);
                                     int adopt = 0, push = 0;
@@ -2403,20 +2883,34 @@ int main(int argc, char **argv) {
                                     g_favsync = 0; trk_set_setting(&t, "fav_sync", 0);
                                 }
                                 break;
-                            case 1: g_rumble = (g_rumble + 1) & 3; trk_set_setting(&t, "rumble", g_rumble); buzz_tap(); break;
-                            case 2: g_sort = (g_sort + 1) % SORT_NMODES; trk_set_setting(&t, "sort", g_sort); break;
-                            case 3: g_view_default = !g_view_default; trk_set_setting(&t, "view", g_view_default);
+                            case SET_RUMBLE: g_rumble = (g_rumble + 1) & 3; trk_set_setting(&t, "rumble", g_rumble); buzz_tap(); break;
+                            case SET_SORT: g_sort = (g_sort + 1) % SORT_NMODES; trk_set_setting(&t, "sort", g_sort); break;
+                            case SET_VIEW: g_view_default = !g_view_default; trk_set_setting(&t, "view", g_view_default);
                                     gmode = g_view_default; break;   /* also flip current view */
-                            case 4: g_show_hidden = !g_show_hidden; trk_set_setting(&t, "show_hidden", g_show_hidden);
-                                    break;                            /* takes effect next time a list opens */
-                            case 5: g_hero_on = !g_hero_on; trk_set_setting(&t, "hero", g_hero_on); break;
-                            case 6: g_theme = (g_theme + 1) % N_THEMES; trk_set_setting(&t, "theme", g_theme);
+                            case SET_HIDDEN: g_show_hidden = !g_show_hidden; trk_set_setting(&t, "show_hidden", g_show_hidden);
+                                    build_consoles();                 /* fully-hidden systems appear/vanish now */
+                                    if (hsel > ncons) hsel = ncons;   /* keep home cursor in range */
+                                    if (htop > hsel)  htop = hsel;
+                                    break;
+                            case SET_HERO: g_hero_on = !g_hero_on; trk_set_setting(&t, "hero", g_hero_on); break;
+                            case SET_THEME: g_theme = (g_theme + 1) % N_THEMES; trk_set_setting(&t, "theme", g_theme);
                                     apply_theme(); build_thumbs(); break;   /* re-tint + rebuild hero */
-                            case 7: draw_help(&g);
+                            case SET_TEXTSIZE:
+                                    g_bigtext = !g_bigtext; trk_set_setting(&t, "text_size", g_bigtext);
+                                    apply_text_size();                /* new row metrics everywhere */
+                                    if (hsel < htop) htop = hsel;
+                                    if (hsel >= htop + g_hvis) htop = hsel - g_hvis + 1;
+                                    draw_home(&g, hsel, htop);        /* repaint under the overlay */
+                                    break;
+                            case SET_STATUSES:
+                                    run_status_editor(&g, in, &t);
+                                    draw_home(&g, hsel, htop);
+                                    break;
+                            case SET_HELP: draw_help(&g);
                                     for (;;) { int ab = input_get(in, 1000);
                                                if (ab == PAD_B || ab == PAD_SELECT || ab == PAD_A) break; }
                                     break;
-                            case 8: draw_about(&g);
+                            case SET_ABOUT: draw_about(&g);
                                     for (;;) { int ab = input_get(in, 1000);
                                                if (ab == PAD_B || ab == PAD_SELECT || ab == PAD_A) break; }
                                     break;
@@ -2453,7 +2947,10 @@ int main(int argc, char **argv) {
                 else if (b == PAD_DOWN || b == PAD_B)   { g_npsel = -1; g_onbanner = 1; }  /* -> banner */
                 else if (b == PAD_A) {                  /* open the game popup */
                     Game *lg = &games[play_idx[g_npsel]];
-                    if (open_detail(&g, in, &t, lg, -1)) { draw_launching(&g, lg->name); launched = 1; break; }
+                    int npsc = -1;   /* Now Playing strip is the global (All Games) scope */
+                    if (open_detail(&g, in, &t, lg, &npsc)) { draw_launching(&g, lg->name); launched = 1; break; }
+                    if (hsel > ncons) hsel = ncons;          /* a hide may drop a console */
+                    if (htop > hsel)  htop = hsel;
                     if (g_nplaying == 0) { g_npsel = -1; g_onbanner = 1; }
                     else if (g_npsel >= g_nplaying) g_npsel = g_nplaying - 1;
                 }
@@ -2467,7 +2964,8 @@ int main(int argc, char **argv) {
             if (g_onbanner) {              /* ---- focus on the Stats banner ---- */
                 if (b == PAD_UP) { if (g_nplaying > 0) { g_onbanner = 0; g_npsel = 0; np_off = 0; } }
                 else if (b == PAD_DOWN) { g_onbanner = 0; }       /* -> console list */
-                else if (b == PAD_A) { if (run_stats(&g, in, &t)) { launched = 1; break; } }
+                else if (b == PAD_A) { if (run_stats(&g, in, &t)) { launched = 1; break; }
+                                       if (hsel > ncons) hsel = ncons; if (htop > hsel) htop = hsel; }
                 draw_home(&g, hsel, htop);
                 continue;
             }
@@ -2502,7 +3000,7 @@ int main(int argc, char **argv) {
                 draw_grid(&g, cc, sel, gtop);
             } else {
                 if (sel < top) top = sel;
-                if (sel >= top + VIS) top = sel - VIS + 1;
+                if (sel >= top + g_vis) top = sel - g_vis + 1;
                 draw_list(&g, cc, sel, top);
             }
             continue;
@@ -2527,7 +3025,7 @@ int main(int argc, char **argv) {
                     if (hsel >= htop + g_hvis) htop = hsel - g_hvis + 1;
                     screen = 0; draw_home(&g, hsel, htop); continue;
                 case PAD_A:
-                    if (nview && open_detail(&g, in, &t, &games[view[sel]], cc)) {
+                    if (nview && open_detail(&g, in, &t, &games[view[sel]], &cc)) {
                         draw_launching(&g, games[view[sel]].name); launched = 1;
                     }
                     break;
@@ -2558,7 +3056,7 @@ int main(int argc, char **argv) {
                 if (hsel >= htop + g_hvis) htop = hsel - g_hvis + 1;
                 screen = 0; draw_home(&g, hsel, htop); continue;
             case PAD_A:
-                if (nview && open_detail(&g, in, &t, &games[view[sel]], cc)) {
+                if (nview && open_detail(&g, in, &t, &games[view[sel]], &cc)) {
                     draw_launching(&g, games[view[sel]].name); launched = 1;
                 }
                 break;
@@ -2567,7 +3065,7 @@ int main(int argc, char **argv) {
         if (launched) break;
         if (sel >= nview) sel = nview > 0 ? nview - 1 : 0;   /* hiding may shrink view */
         if (sel < top) top = sel;
-        if (sel >= top + VIS) top = sel - VIS + 1;
+        if (sel >= top + g_vis) top = sel - g_vis + 1;
         draw_list(&g, cc, sel, top);
     }
 

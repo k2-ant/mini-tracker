@@ -44,8 +44,9 @@ if [ -f /tmp/mt_cmd ]; then
         TMP=/tmp/mt_recent_merge.json
         {
             cat /tmp/mt_recent
-            # drop any prior entry for this exact rompath (KEY is non-empty: guarded above)
-            [ -f "$RL" ] && grep -vF "$KEY" "$RL"
+            # drop any prior entry for this exact rompath (KEY is non-empty: guarded above).
+            # Match the quoted value so Foo.gb doesn't also drop Foo.gbc's card.
+            [ -f "$RL" ] && grep -vF "\"$KEY\"" "$RL"
         } | head -n 40 > "$TMP"
         # only commit if we produced a non-empty file
         [ -s "$TMP" ] && mv -f "$TMP" "$RL"

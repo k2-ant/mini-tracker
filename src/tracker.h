@@ -18,6 +18,7 @@
 #define TRK_PLAYING   "playing"
 #define TRK_BEATEN    "beaten"
 #define TRK_ABANDONED "abandoned"
+/* User-defined statuses are stored as "custom1".."custom4". */
 
 typedef struct {
     sqlite3 *db;        /* our writable tracker.sqlite */
@@ -47,12 +48,24 @@ int  trk_set_rating(Tracker *t, const char *rom_path, int rating /*tier 1-6 (F..
 /* Hide/unhide a game (1 = hidden from all views). */
 int  trk_set_hidden(Tracker *t, const char *rom_path, int hidden, long now_epoch);
 
-/* Delete game rows whose ROM file is gone (skipped if roms_dir isn't a live dir). */
+/* Delete game rows whose ROM file is gone (skipped if roms_dir isn't a live dir).
+ * Their status/tier is moved to status_archive first, not lost. */
 int  trk_prune_missing(Tracker *t, const char *roms_dir);
+
+/* Re-attach archived status/tier (from pruned games) to games that came back
+ * or were renamed. Run after trk_prune_missing. Returns the number restored. */
+int  trk_restore_archived(Tracker *t, long now_epoch);
 
 /* Persisted app settings (stored in the meta table). */
 int  trk_get_setting(Tracker *t, const char *key, int def);
 void trk_set_setting(Tracker *t, const char *key, int value);
+
+/* Text settings (meta table): status names etc. */
+int  trk_get_text(Tracker *t, const char *key, char *out, int n, const char *def);
+void trk_set_text(Tracker *t, const char *key, const char *value);
+
+/* Bulk-move every game from one status to another (custom-status delete). */
+int  trk_reassign_status(Tracker *t, const char *from, const char *to, long now_epoch);
 
 /* Print a stats dashboard (overall + per-console) to stdout. */
 int  trk_print_stats(Tracker *t);

@@ -30,11 +30,14 @@ It never touches firmware or OnionOS's data, and **uninstalling is deleting one 
 
 ## What it does
 
-- **Status tracking** — Backlog / Playing / Beaten / Abandoned, one button each.
+- **Status tracking** — Backlog / Playing / Beaten / Abandoned, one button each. Rename them, or
+  add up to four of your own (Wishlist, On Hold, ...) in Settings → Statuses.
 - **Tier list** — rank beaten games S through F, overall or per console, and drill into any tier.
 - **Stats** — completion %, library breakdown, beaten-by-month, most-played.
 - **Now Playing** — your in-progress games up front, launch straight into them.
 - **Box art** — grid or list view, with curated names and art from OnionOS where you have them.
+- **Text size** — Normal or Large (Settings → Text size). Large makes every screen easier to read;
+  lists just scroll a little more.
 
 Plus a few things worth finding on your own.
 
@@ -65,6 +68,9 @@ bigger screen yet.
   (Settings → Default view) for a clean look. The app picks a sensible default on first run.
 - **Names and art** come from each system's `miyoogamelist.xml` when present, so your library reads
   like the OnionOS menus.
+- **Renaming a ROM keeps its status and tier.** If a ROM disappears and comes back, or a ROM in
+  the same system shows up with the same title (ignoring tags like `(USA)`), its status and rank
+  are restored.
 - **Playtime and stats** are pulled from OnionOS's own play log, so they fill in over time as you
   actually play.
 - **Launching** goes through OnionOS, so games show up in recents / GameSwitcher. A few standalone

@@ -26,6 +26,9 @@ docs/SAFETY.md
 # Release artifact (attached to the GitHub Release, not committed)
 MiniTracker.zip
 
+# Host screenshot harness output
+tools/screens/screens
+
 # OS noise
 .DS_Store
 ._*
